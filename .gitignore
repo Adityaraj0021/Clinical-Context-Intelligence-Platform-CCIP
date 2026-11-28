@@ -24,10 +24,5 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 
-# Extra docs & personal files (keep only README.md & ARCHITECTURE.md)
-API_DOCUMENTATION.md
-DEVELOPMENT_STATUS.md
-NEXT_SESSION.md
-TODO.md
-Aditya_Raj_Resume.tex
-testing/*.md
+# Extra docs (keep only README.md & ARCHITECTURE.md)
+doc/
