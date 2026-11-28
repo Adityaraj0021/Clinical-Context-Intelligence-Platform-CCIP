@@ -1,0 +1,431 @@
+version: "3.9"
+
+# =============================================================================
+# Clinical Context Intelligence Platform — Docker Compose (Development)
+# =============================================================================
+# Usage:
+#   docker compose -f infrastructure/docker/docker-compose.yml up -d
+# =============================================================================
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  networks:
+    - ccip-network
+  env_file:
+    - ../../.env
+
+services:
+  # ---------------------------------------------------------------------------
+  # Data Stores
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: ccip-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ccip_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ccip_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-ccip}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ccip_admin} -d ${POSTGRES_DB:-ccip}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ccip-network
+
+  neo4j:
+    image: neo4j:5.15-community
+    container_name: ccip-neo4j
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-ccip_neo4j_dev}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_max__size: 512m
+    ports:
+      - "127.0.0.1:7474:7474"   # Browser
+      - "127.0.0.1:7687:7687"   # Bolt
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD", "neo4j", "status"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    networks:
+      - ccip-network
+
+  qdrant:
+    image: qdrant/qdrant:v1.7.4
+    container_name: ccip-qdrant
+    ports:
+      - "127.0.0.1:6333:6333"   # REST
+      - "127.0.0.1:6334:6334"   # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ccip-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: ccip-redis
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ccip-network
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: ccip-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-ccip_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-ccip_minio_dev}
+    ports:
+      - "127.0.0.1:9000:9000"   # API
+      - "127.0.0.1:9001:9001"   # Console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ccip-network
+
+  # ---------------------------------------------------------------------------
+  # Microservices
+  # ---------------------------------------------------------------------------
+  gateway:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/gateway/Dockerfile
+    container_name: ccip-gateway
+    ports:
+      - "${GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: gateway
+      SERVICE_PORT: 8000
+      PYTHONPATH: /
+
+  auth-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/auth/Dockerfile
+    container_name: ccip-auth
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: auth-service
+      SERVICE_PORT: 8001
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  patient-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/patient/Dockerfile
+    container_name: ccip-patient
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: patient-service
+      SERVICE_PORT: 8002
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  org-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/organization/Dockerfile
+    container_name: ccip-org
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: org-service
+      SERVICE_PORT: 8003
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  fhir-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/fhir/Dockerfile
+    container_name: ccip-fhir
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: fhir-service
+      SERVICE_PORT: 8004
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  clinical-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/clinical/Dockerfile
+    container_name: ccip-clinical
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: clinical-service
+      SERVICE_PORT: 8005
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kg-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/kg/Dockerfile
+    container_name: ccip-kg
+    depends_on:
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: kg-service
+      SERVICE_PORT: 8006
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8006/health')"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  vector-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/vector/Dockerfile
+    container_name: ccip-vector
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: vector-service
+      SERVICE_PORT: 8007
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8007/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  graphrag-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/graphrag/Dockerfile
+    container_name: ccip-graphrag
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kg-service:
+        condition: service_healthy
+      vector-service:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: graphrag-service
+      SERVICE_PORT: 8008
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  abdm-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/abdm/Dockerfile
+    container_name: ccip-abdm
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: abdm-service
+      SERVICE_PORT: 8009
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8009/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  notification-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/notification/Dockerfile
+    container_name: ccip-notification
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: notification-service
+      SERVICE_PORT: 8010
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8010/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  audit-service:
+    <<: *service-defaults
+    build:
+      context: ../../
+      dockerfile: services/audit/Dockerfile
+    container_name: ccip-audit
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      SERVICE_NAME: audit-service
+      SERVICE_PORT: 8011
+      PYTHONPATH: /
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8011/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    restart: unless-stopped
+    build:
+      context: ../../frontend
+      dockerfile: Dockerfile
+    container_name: ccip-frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+    depends_on:
+      - gateway
+    networks:
+      - ccip-network
+
+  # ---------------------------------------------------------------------------
+  # Monitoring
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.48.1
+    container_name: ccip-prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - ccip-network
+
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: ccip-grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - ccip-network
+
+volumes:
+  postgres_data:
+  neo4j_data:
+  qdrant_data:
+  redis_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  ccip-network:
+    driver: bridge
+    name: ccip-network
+
+
