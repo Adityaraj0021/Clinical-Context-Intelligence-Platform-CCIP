@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean, Column, DateTime, Float, ForeignKey, Index, Integer,
-    String, Text, UniqueConstraint,
+    JSON, String, Text, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import relationship
@@ -167,8 +167,8 @@ class Duplicate(Base):
     # Similarity analysis
     similarity_score = Column(Float, nullable=False)  # 0.0 to 1.0
     similarity_method = Column(String(50))  # fuzzy_matching, ml_model, exact
-    matching_fields = Column(ARRAY(String))  # Which fields matched?
-    differing_fields = Column(ARRAY(String))  # Which fields differ?
+    matching_fields = Column(JSON().with_variant(ARRAY(String), "postgresql"), default=list)  # Which fields matched?
+    differing_fields = Column(JSON().with_variant(ARRAY(String), "postgresql"), default=list)  # Which fields differ?
     
     # Comparison details
     comparison_data = Column(JSONB)  # Detailed field-by-field comparison

@@ -74,7 +74,8 @@ async def custom_health_check() -> dict:
         if qdrant.client:
             info = await qdrant.client.get_collection(settings.QDRANT_COLLECTION_NAME)
             checks["qdrant"] = "healthy"
-            checks["qdrant_vectors"] = info.vectors_count
+            vcount = getattr(info, "vectors_count", None)
+            checks["qdrant_vectors"] = vcount if vcount is not None else getattr(info, "points_count", 0)
         else:
             checks["qdrant"] = "not_connected"
     except Exception as e:

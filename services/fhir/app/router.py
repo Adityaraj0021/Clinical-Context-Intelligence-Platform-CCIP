@@ -177,6 +177,7 @@ async def list_patient_resources(
     patient_id: uuid.UUID,
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
+    resource_type: str | None = Query(None, description="Optional filter by FHIR resource type"),
     user: UserContext = Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -184,7 +185,7 @@ async def list_patient_resources(
     await authorize_patient_access(db, user, patient_id)
     service = FHIRService(db)
     resources, total = await service.list_resources_by_patient(
-        user.tenant_id, patient_id, skip, limit
+        user.tenant_id, patient_id, skip, limit, resource_type=resource_type
     )
     response = ResourceListResponse(
         resources=resources,

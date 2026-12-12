@@ -38,6 +38,9 @@ def mock_db():
     session = AsyncMock()
     session.add = MagicMock()
     session.commit = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.mappings.return_value.all.return_value = []
+    session.execute = AsyncMock(return_value=mock_result)
     return session
 
 
@@ -239,7 +242,7 @@ class TestGraphService:
     @pytest.mark.asyncio
     async def test_get_patient_graph_no_patient_node(self, graph_service, mock_neo4j):
         """get_patient_graph should return empty graph if patient not in Neo4j."""
-        mock_neo4j.find_nodes.return_value = []
+        mock_neo4j.execute_query.return_value = []
 
         result = await graph_service.get_patient_graph(PATIENT_ID)
 
@@ -250,9 +253,7 @@ class TestGraphService:
     async def test_get_patient_graph_with_data(self, graph_service, mock_neo4j):
         """get_patient_graph should traverse graph from patient node."""
         # Mock patient node found
-        mock_patient = MagicMock()
-        mock_patient.element_id = "4:patient:0"
-        mock_neo4j.find_nodes.return_value = [mock_patient]
+        mock_neo4j.execute_query.return_value = [{"id": "4:patient:0"}]
 
         # Mock graph traversal
         mock_neo4j.traverse_graph.return_value = {

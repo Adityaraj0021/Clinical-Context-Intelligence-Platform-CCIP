@@ -11,6 +11,8 @@ COPY services/patient/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY services/patient/app/ ./app/
+COPY services/patient/alembic/ ./alembic/
+COPY services/patient/alembic.ini ./alembic.ini
 
 EXPOSE 8002
 

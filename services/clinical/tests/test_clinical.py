@@ -12,7 +12,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.dialects.postgresql import JSONB, ARRAY
+from sqlalchemy.dialects.postgresql import JSONB, ARRAY, UUID as PG_UUID
 
 @compiles(JSONB, "sqlite")
 def compile_jsonb_sqlite(type_, compiler, **kw):
@@ -22,12 +22,16 @@ def compile_jsonb_sqlite(type_, compiler, **kw):
 def compile_array_sqlite(type_, compiler, **kw):
     return "JSON"
 
+@compiles(PG_UUID, "sqlite")
+def compile_uuid_sqlite(type_, compiler, **kw):
+    return "CHAR(36)"
 
-from ccip_shared.schemas import UserContext, UserRole
+
+from shared.ccip_shared.schemas import UserContext, UserRole
 from app.database import Base, get_db
 from app.models import ResolvedEntity, EntityLink, Duplicate, Conflict
 from app.main import app
-from ccip_shared.auth import get_current_user, require_role
+from shared.ccip_shared.auth import get_current_user, require_role
 
 # Test constants
 _TEST_USER_ID = uuid.uuid4()

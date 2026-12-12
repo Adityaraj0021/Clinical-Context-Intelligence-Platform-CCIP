@@ -7,38 +7,77 @@ Tests for organization, department, and staff management.
 from __future__ import annotations
 
 import pytest
+import pytest_asyncio
 import uuid
-from datetime import datetime, timezone
 from httpx import AsyncClient, ASGITransport
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.dialects.postgresql import JSONB, ARRAY, UUID as PG_UUID
 
+
+@compiles(JSONB, "sqlite")
+def compile_jsonb_sqlite(type_, compiler, **kw):
+    return "JSON"
+
+
+@compiles(ARRAY, "sqlite")
+def compile_array_sqlite(type_, compiler, **kw):
+    return "JSON"
+
+
+@compiles(PG_UUID, "sqlite")
+def compile_uuid_sqlite(type_, compiler, **kw):
+    return "CHAR(36)"
+
+
+from app.database import Base, get_db
 from app.main import app
+from shared.ccip_shared.auth import get_current_user
+from shared.ccip_shared.schemas import UserContext, UserRole
+
+_test_engine = create_async_engine(
+    "sqlite+aiosqlite://",
+    connect_args={"check_same_thread": False},
+)
+_TestSessionLocal = async_sessionmaker(_test_engine, class_=AsyncSession, expire_on_commit=False)
+
+
+async def _override_get_db():
+    async with _TestSessionLocal() as session:
+        try:
+            yield session
+        finally:
+            await session.close()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def setup_db():
+    for table in Base.metadata.tables.values():
+        table.schema = None
+    async with _test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    async with _test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
 
 
 @pytest.fixture
-def mock_user_context(monkeypatch):
-    """Mock authentication to bypass JWT verification."""
-    from ccip_shared.schemas import UserContext, UserRole
-    
-    async def mock_get_current_user():
-        return UserContext(
-            user_id=uuid.uuid4(),
-            tenant_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
-            role=UserRole.ADMIN,
-            email="admin@test.com",
-        )
-    
-    async def mock_require_role(*roles):
-        async def wrapper():
-            return await mock_get_current_user()
-        return wrapper
-    
-    from ccip_shared import auth
-    monkeypatch.setattr(auth, "get_current_user", mock_get_current_user)
-    monkeypatch.setattr(auth, "require_role", mock_require_role)
+def mock_user_context():
+    """Override FastAPI DB and auth dependencies for testing."""
+    user = UserContext(
+        user_id=uuid.uuid4(),
+        tenant_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        role=UserRole.ADMIN,
+        email="admin@test.com",
+    )
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user] = lambda: user
+    yield user
+    app.dependency_overrides.clear()
 
 
-@pytest.fixture
-async def client():
+@pytest_asyncio.fixture
+async def client(mock_user_context):
     """Async HTTP client for testing."""
     async with AsyncClient(
         transport=ASGITransport(app=app),

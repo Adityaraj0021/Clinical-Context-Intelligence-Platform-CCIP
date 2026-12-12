@@ -9,7 +9,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.ccip_shared.auth import get_current_user, require_role
+from shared.ccip_shared.auth import authorize_patient_access, get_current_user, require_role
 from shared.ccip_shared.schemas import StandardResponse, UserContext, UserRole
 
 from app.database import get_db
@@ -115,9 +115,15 @@ async def list_patients(
     user: UserContext = Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Search or list patient profiles within the tenant."""
+    """Search or list patient profiles within the tenant (physicians see consented patients)."""
     service = PatientService(db)
-    results = await service.list_patients(tenant_id=user.tenant_id, query=q, limit=limit)
+    consented_user = user.user_id if user.role == UserRole.PHYSICIAN else None
+    results = await service.list_patients(
+        tenant_id=user.tenant_id,
+        query=q,
+        limit=limit,
+        consented_to_user_id=consented_user,
+    )
     return StandardResponse(data=[p.model_dump(mode="json") for p in results])
 
 
@@ -152,6 +158,7 @@ async def get_patient_by_id(
     db: AsyncSession = Depends(get_db),
 ):
     """Get a patient profile by ID (physician/admin only — consent required)."""
+    await authorize_patient_access(db, user, patient_id)
     service = PatientService(db)
     result = await service.get_profile_by_id(patient_id, tenant_id=user.tenant_id)
     return StandardResponse(data=result.model_dump(mode="json"))

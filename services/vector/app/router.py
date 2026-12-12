@@ -41,11 +41,13 @@ def _svc(
     qdrant: QdrantService = Depends(get_qdrant),
     current_user: CurrentUser = Depends(get_current_user),
 ) -> VectorService:
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     return VectorService(
         db=db,
         qdrant=qdrant,
         tenant_id=current_user.tenant_id,
         user_id=current_user.user_id,
+        user_role=role_val,
     )
 
 

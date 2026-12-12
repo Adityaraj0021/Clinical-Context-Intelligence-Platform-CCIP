@@ -46,11 +46,13 @@ def _get_graph_service(
     current_user: CurrentUser = Depends(get_current_user),
 ) -> GraphService:
     """Create GraphService with current user context."""
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     return GraphService(
         db=db,
         neo4j=neo4j,
         tenant_id=current_user.tenant_id,
         user_id=current_user.user_id,
+        user_role=role_val,
     )
 
 

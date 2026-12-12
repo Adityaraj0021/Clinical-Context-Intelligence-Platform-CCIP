@@ -49,12 +49,12 @@ export default function HomePage() {
     },
     {
       title: "Admin Portal",
-      desc: "Platform administration, multi-tenant governance, immutable HIPAA/GDPR audit logs with CSV compliance export.",
+      desc: "Platform administration, multi-tenant governance, immutable audit logs with CSV export.",
       role: "admin",
       href: "/admin",
       icon: ShieldCheck,
       color: "from-purple-600 to-indigo-600",
-      features: ["Immutable Audit Trail", "HIPAA/GDPR Compliance Export", "User & Tenant Access", "Service Health"],
+      features: ["Immutable Audit Trail", "Audit CSV Export", "User & Tenant Access", "Service Health"],
     },
   ];
 
@@ -67,10 +67,10 @@ export default function HomePage() {
           <span>Clinical Context Intelligence Platform</span>
         </div>
         <h1 className="text-4xl sm:text-5xl font-extrabold text-slate-900 tracking-tight max-w-3xl mx-auto">
-          ABDM-Compliant Clinical <span className="text-blue-600">GraphRAG Synthesizer</span>
+          ABDM-Aligned Clinical <span className="text-blue-600">GraphRAG Synthesizer</span>
         </h1>
         <p className="text-base sm:text-lg text-slate-600 max-w-2xl mx-auto">
-          Unifying fragmented healthcare records across India's National Health Stack. Integrating temporal knowledge graphs, semantic vector search, and LLM reasoning for high-trust clinical intelligence.
+          Unifying fragmented healthcare records across India&apos;s National Health Stack. Integrating temporal knowledge graphs, semantic vector search, and LLM reasoning for high-trust clinical intelligence.
         </p>
 
         {/* Stats bar */}

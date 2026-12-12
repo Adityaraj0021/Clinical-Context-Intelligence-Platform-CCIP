@@ -116,6 +116,8 @@ class DuplicateResponse(BaseModel):
     differing_fields: List[str] = []
     comparison_data: Optional[Dict[str, Any]] = None
     status: str
+    resolution_action: Optional[str] = None
+    resolution_notes: Optional[str] = None
     detected_at: datetime
     
     class Config:
@@ -154,6 +156,8 @@ class ConflictResponse(BaseModel):
     description: Optional[str] = None
     recommendation: Optional[str] = None
     status: str
+    resolution_action: Optional[str] = None
+    resolution_notes: Optional[str] = None
     detected_at: datetime
     requires_human_review: bool
     
@@ -190,6 +194,8 @@ class MissingDataAlertResponse(BaseModel):
     clinical_impact: Optional[str] = None
     detected_reason: Optional[str] = None
     status: str
+    resolution_action: Optional[str] = None
+    resolution_notes: Optional[str] = None
     detected_at: datetime
     expected_date_range_start: Optional[datetime] = None
     expected_date_range_end: Optional[datetime] = None

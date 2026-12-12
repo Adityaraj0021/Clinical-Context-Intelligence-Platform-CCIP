@@ -66,7 +66,8 @@ class QdrantService:
 
     async def _ensure_collection(self):
         """Create the collection if it doesn't exist."""
-        exists = await self.client.collection_exists(self.collection)
+        collections = await self.client.get_collections()
+        exists = any(c.name == self.collection for c in collections.collections)
         if not exists:
             await self.client.create_collection(
                 collection_name=self.collection,
@@ -187,6 +188,50 @@ class QdrantService:
             List of scored Qdrant points
         """
         qdrant_filter = _build_filter(filters) if filters else None
+
+        if hasattr(self.client, "query_points"):
+            try:
+                response = await self.client.query_points(
+                    collection_name=self.collection,
+                    query=query_vector,
+                    limit=top_k,
+                    score_threshold=score_threshold,
+                    query_filter=qdrant_filter,
+                    with_payload=True,
+                )
+                return list(response.points)
+            except Exception as exc:
+                if "404" not in str(exc):
+                    raise
+                # Qdrant v1.7.4 does not support /points/query; use /points/search REST endpoint
+                import httpx
+                body: Dict[str, Any] = {
+                    "vector": query_vector,
+                    "limit": top_k,
+                    "with_payload": True,
+                }
+                if score_threshold is not None:
+                    body["score_threshold"] = score_threshold
+                if qdrant_filter is not None:
+                    body["filter"] = qdrant_filter.model_dump(exclude_none=True)
+                headers = {"api-key": settings.QDRANT_API_KEY} if settings.QDRANT_API_KEY else {}
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.post(
+                        f"{settings.qdrant_url}/collections/{self.collection}/points/search",
+                        json=body,
+                        headers=headers,
+                    )
+                    resp.raise_for_status()
+                    items = resp.json().get("result", [])
+                return [
+                    ScoredPoint(
+                        id=item["id"],
+                        version=item.get("version", 0),
+                        score=item.get("score", 0.0),
+                        payload=item.get("payload"),
+                    )
+                    for item in items
+                ]
 
         results = await self.client.search(
             collection_name=self.collection,

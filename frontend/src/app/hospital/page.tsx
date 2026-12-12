@@ -115,7 +115,7 @@ export default function HospitalPortalPage() {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.role !== "hospital_admin") return;
     loadOrganization();
     loadPatients();
     loadTelemetry();

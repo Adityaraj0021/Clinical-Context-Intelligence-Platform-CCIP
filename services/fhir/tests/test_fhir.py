@@ -13,12 +13,29 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.dialects.postgresql import JSONB, ARRAY, UUID as PG_UUID
 
-from ccip_shared.schemas import UserContext, UserRole
+
+@compiles(JSONB, "sqlite")
+def compile_jsonb_sqlite(type_, compiler, **kw):
+    return "JSON"
+
+
+@compiles(ARRAY, "sqlite")
+def compile_array_sqlite(type_, compiler, **kw):
+    return "JSON"
+
+
+@compiles(PG_UUID, "sqlite")
+def compile_uuid_sqlite(type_, compiler, **kw):
+    return "CHAR(36)"
+
+from shared.ccip_shared.schemas import UserContext, UserRole
 from app.database import Base, get_db
 from app.models import FHIRBundle, FHIRResource
 from app.main import app
-from ccip_shared.auth import get_current_user, require_role
+from shared.ccip_shared.auth import get_current_user, require_role
 
 # ---------------------------------------------------------------------------
 # Test constants
@@ -158,23 +175,17 @@ async def admin_client():
 
 
 @pytest_asyncio.fixture()
-async def ingested_bundle(physician_client: AsyncClient):
+async def ingested_bundle(physician_client: AsyncClient, monkeypatch):
     """Ingest a sample bundle and return the response data."""
-    # Mock MinIO by skipping actual storage
-    from unittest.mock import AsyncMock
     from app import service
-    original_store = service.FHIRService.store_bundle_to_minio
-    service.FHIRService.store_bundle_to_minio = AsyncMock(return_value="mocked/path/bundle.json")
-    
+    monkeypatch.setattr(service.minio_client, "upload_bundle", lambda *a, **kw: "mocked/path/bundle.json")
+
     resp = await physician_client.post("/api/v1/fhir/bundles", json={
         "bundle": _SAMPLE_BUNDLE,
-        "patient_id": str(_TEST_PATIENT_ID),
         "organization_id": str(_TEST_ORG_ID),
+        "source_system": "test-ehr",
     })
-    
-    # Restore original method
-    service.FHIRService.store_bundle_to_minio = original_store
-    
+
     assert resp.status_code == 200
     return resp.json()["data"]
 
@@ -197,68 +208,55 @@ async def test_health_liveness(physician_client: AsyncClient):
 # ============================================================================
 
 @pytest.mark.asyncio
-async def test_ingest_bundle_success(physician_client: AsyncClient):
+async def test_ingest_bundle_success(physician_client: AsyncClient, monkeypatch):
     """Successfully ingest a valid FHIR bundle."""
-    # Mock MinIO storage
-    from unittest.mock import AsyncMock
     from app import service
-    original_store = service.FHIRService.store_bundle_to_minio
-    service.FHIRService.store_bundle_to_minio = AsyncMock(return_value="mocked/path/bundle.json")
-    
+    monkeypatch.setattr(service.minio_client, "upload_bundle", lambda *a, **kw: "mocked/path/bundle.json")
+
     response = await physician_client.post("/api/v1/fhir/bundles", json={
         "bundle": _SAMPLE_BUNDLE,
-        "patient_id": str(_TEST_PATIENT_ID),
         "organization_id": str(_TEST_ORG_ID),
+        "source_system": "test-ehr",
     })
-    
-    # Restore
-    service.FHIRService.store_bundle_to_minio = original_store
-    
+
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["bundle_id"] == "test-bundle-001"
     assert data["bundle_type"] == "transaction"
     assert data["resource_count"] == 2
-    assert data["patient_id"] == str(_TEST_PATIENT_ID)
     assert data["organization_id"] == str(_TEST_ORG_ID)
-    assert data["status"] == "ingested"
+    assert data["status"] == "completed"
 
 
 @pytest.mark.asyncio
-async def test_ingest_bundle_minimal(physician_client: AsyncClient):
-    """Ingest bundle without patient_id/organization_id."""
-    from unittest.mock import AsyncMock
+async def test_ingest_bundle_minimal(physician_client: AsyncClient, monkeypatch):
+    """Ingest bundle without organization_id."""
     from app import service
-    original_store = service.FHIRService.store_bundle_to_minio
-    service.FHIRService.store_bundle_to_minio = AsyncMock(return_value="mocked/path/bundle.json")
-    
+    monkeypatch.setattr(service.minio_client, "upload_bundle", lambda *a, **kw: "mocked/path/bundle.json")
+
     response = await physician_client.post("/api/v1/fhir/bundles", json={
         "bundle": _SAMPLE_BUNDLE,
     })
-    
-    service.FHIRService.store_bundle_to_minio = original_store
-    
+
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["patient_id"] is None
     assert data["organization_id"] is None
+    assert data["resource_count"] == 2
 
 
 @pytest.mark.asyncio
 async def test_ingest_bundle_invalid_fhir(physician_client: AsyncClient):
-    """Invalid FHIR bundle should fail validation → 400."""
+    """Invalid FHIR bundle should fail validation → 422."""
     response = await physician_client.post("/api/v1/fhir/bundles", json={
         "bundle": _INVALID_BUNDLE,
     })
-    assert response.status_code == 400
-    assert "validation failed" in response.json()["error"]["message"].lower()
+    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
 async def test_ingest_bundle_missing_bundle(physician_client: AsyncClient):
     """Missing 'bundle' field → 422."""
     response = await physician_client.post("/api/v1/fhir/bundles", json={
-        "patient_id": str(_TEST_PATIENT_ID),
+        "organization_id": str(_TEST_ORG_ID),
     })
     assert response.status_code == 422
 
@@ -283,41 +281,16 @@ async def test_list_bundles_with_data(physician_client: AsyncClient, ingested_bu
     data = response.json()["data"]
     assert data["total"] == 1
     assert len(data["bundles"]) == 1
-    assert data["bundles"][0]["bundle_id"] == "test-bundle-001"
+    assert data["bundles"][0]["id"] == ingested_bundle["id"]
 
 
 @pytest.mark.asyncio
 async def test_list_bundles_pagination(physician_client: AsyncClient, ingested_bundle):
-    response = await physician_client.get("/api/v1/fhir/bundles?limit=10&offset=0")
+    response = await physician_client.get("/api/v1/fhir/bundles?skip=0&limit=10")
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["limit"] == 10
-    assert data["offset"] == 0
-
-
-@pytest.mark.asyncio
-async def test_list_bundles_filter_by_patient(physician_client: AsyncClient, ingested_bundle):
-    response = await physician_client.get(f"/api/v1/fhir/bundles?patient_id={_TEST_PATIENT_ID}")
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["total"] == 1
-
-
-@pytest.mark.asyncio
-async def test_list_bundles_filter_by_org(physician_client: AsyncClient, ingested_bundle):
-    response = await physician_client.get(f"/api/v1/fhir/bundles?organization_id={_TEST_ORG_ID}")
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["total"] == 1
-
-
-@pytest.mark.asyncio
-async def test_list_bundles_filter_no_match(physician_client: AsyncClient, ingested_bundle):
-    fake_patient = uuid.uuid4()
-    response = await physician_client.get(f"/api/v1/fhir/bundles?patient_id={fake_patient}")
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["total"] == 0
+    assert data["page"] == 1
+    assert data["page_size"] == 10
 
 
 # ============================================================================
@@ -342,7 +315,7 @@ async def test_get_bundle_by_id_not_found(physician_client: AsyncClient):
 
 
 # ============================================================================
-# FHIR Resources — List by Type
+# FHIR Resources — List by Type & Patient
 # ============================================================================
 
 @pytest.mark.asyncio
@@ -374,28 +347,15 @@ async def test_list_resources_by_type_empty(physician_client: AsyncClient, inges
 
 @pytest.mark.asyncio
 async def test_list_resources_pagination(physician_client: AsyncClient, ingested_bundle):
-    response = await physician_client.get("/api/v1/fhir/resources/Observation?limit=5&offset=0")
+    response = await physician_client.get("/api/v1/fhir/resources/Observation?skip=0&limit=5")
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["limit"] == 5
-    assert data["offset"] == 0
-
-
-# ============================================================================
-# FHIR Resources — Get Patient Resources
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_get_patient_resources(physician_client: AsyncClient, ingested_bundle):
-    response = await physician_client.get(f"/api/v1/fhir/patients/{_TEST_PATIENT_ID}/resources")
-    assert response.status_code == 200
-    data = response.json()["data"]
-    # All resources in the bundle are linked to this patient
-    assert data["total"] >= 1
+    assert data["page"] == 1
+    assert data["page_size"] == 5
 
 
 @pytest.mark.asyncio
-async def test_get_patient_resources_not_found(physician_client: AsyncClient, ingested_bundle):
+async def test_get_patient_resources_empty(physician_client: AsyncClient):
     fake_patient = uuid.uuid4()
     response = await physician_client.get(f"/api/v1/fhir/patients/{fake_patient}/resources")
     assert response.status_code == 200
@@ -403,71 +363,35 @@ async def test_get_patient_resources_not_found(physician_client: AsyncClient, in
     assert data["total"] == 0
 
 
-@pytest.mark.asyncio
-async def test_get_patient_resources_filter_by_type(physician_client: AsyncClient, ingested_bundle):
-    response = await physician_client.get(
-        f"/api/v1/fhir/patients/{_TEST_PATIENT_ID}/resources?resource_type=Observation"
-    )
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert all(r["resource_type"] == "Observation" for r in data["resources"])
-
-
-# ============================================================================
-# FHIR Resource — Get by ID
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_get_resource_by_id_success(physician_client: AsyncClient, ingested_bundle):
-    # Get the first resource from the ingested bundle
-    list_resp = await physician_client.get("/api/v1/fhir/resources/Patient")
-    resources = list_resp.json()["data"]["resources"]
-    assert len(resources) > 0
-    
-    resource_id = resources[0]["id"]
-    response = await physician_client.get(f"/api/v1/fhir/resources/{resource_id}")
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["id"] == resource_id
-
-
-@pytest.mark.asyncio
-async def test_get_resource_by_id_not_found(physician_client: AsyncClient):
-    fake_id = str(uuid.uuid4())
-    response = await physician_client.get(f"/api/v1/fhir/resources/{fake_id}")
-    assert response.status_code == 404
-
-
 # ============================================================================
 # FHIR Validation
 # ============================================================================
 
 @pytest.mark.asyncio
-async def test_validate_bundle_valid(physician_client: AsyncClient):
+async def test_validate_resource_valid(physician_client: AsyncClient):
     response = await physician_client.post("/api/v1/fhir/validate", json={
-        "bundle": _SAMPLE_BUNDLE,
+        "resource": _SAMPLE_BUNDLE["entry"][0]["resource"],
     })
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["is_valid"] is True
-    assert data["resource_count"] == 2
+    assert data["valid"] is True
+    assert data["resource_type"] == "Patient"
 
 
 @pytest.mark.asyncio
-async def test_validate_bundle_invalid(physician_client: AsyncClient):
+async def test_validate_resource_invalid(physician_client: AsyncClient):
     response = await physician_client.post("/api/v1/fhir/validate", json={
-        "bundle": _INVALID_BUNDLE,
+        "resource": _INVALID_BUNDLE,
     })
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["is_valid"] is False
-    assert "errors" in data
+    assert data["valid"] is False
     assert len(data["errors"]) > 0
 
 
 @pytest.mark.asyncio
-async def test_validate_bundle_missing_field(physician_client: AsyncClient):
-    """Missing 'bundle' field → 422."""
+async def test_validate_resource_missing_field(physician_client: AsyncClient):
+    """Missing 'resource' field → 422."""
     response = await physician_client.post("/api/v1/fhir/validate", json={})
     assert response.status_code == 422
 
@@ -483,7 +407,7 @@ async def test_get_statistics_empty(admin_client: AsyncClient):
     data = response.json()["data"]
     assert data["total_bundles"] == 0
     assert data["total_resources"] == 0
-    assert data["resource_types"] == {}
+    assert data["resources_by_type"] == {}
 
 
 @pytest.mark.asyncio
@@ -493,80 +417,65 @@ async def test_get_statistics_with_data(admin_client: AsyncClient, ingested_bund
     data = response.json()["data"]
     assert data["total_bundles"] == 1
     assert data["total_resources"] == 2
-    assert "Patient" in data["resource_types"]
-    assert "Observation" in data["resource_types"]
-    assert data["resource_types"]["Patient"] == 1
-    assert data["resource_types"]["Observation"] == 1
+    assert data["resources_by_type"]["Patient"] == 1
+    assert data["resources_by_type"]["Observation"] == 1
 
 
 # ============================================================================
-# Schema Validation (unit tests)
+# Schema Validation & FHIR Parser Unit Tests
 # ============================================================================
 
 class TestSchemaValidation:
-    def test_bundle_ingest_request(self):
-        from app.schemas import BundleIngestRequest
-        req = BundleIngestRequest(bundle=_SAMPLE_BUNDLE)
+    def test_bundle_upload_request(self):
+        from app.schemas import FHIRBundleUploadRequest
+        req = FHIRBundleUploadRequest(bundle=_SAMPLE_BUNDLE)
         assert req.bundle["resourceType"] == "Bundle"
 
     def test_validation_request(self):
-        from app.schemas import ValidationRequest
-        req = ValidationRequest(bundle=_SAMPLE_BUNDLE)
-        assert req.bundle["type"] == "transaction"
+        from app.schemas import FHIRValidationRequest
+        req = FHIRValidationRequest(resource=_SAMPLE_BUNDLE["entry"][0]["resource"])
+        assert req.resource["resourceType"] == "Patient"
 
     def test_bundle_list_response(self):
         from app.schemas import BundleListResponse
-        resp = BundleListResponse(bundles=[], total=0, limit=50, offset=0)
+        resp = BundleListResponse(bundles=[], total=0, page=1, page_size=50)
         assert resp.total == 0
 
     def test_resource_list_response(self):
         from app.schemas import ResourceListResponse
-        resp = ResourceListResponse(resources=[], total=0, limit=50, offset=0)
+        resp = ResourceListResponse(resources=[], total=0, page=1, page_size=50)
         assert resp.total == 0
 
-
-# ============================================================================
-# FHIR Parser Unit Tests
-# ============================================================================
 
 class TestFHIRParser:
     def test_validate_valid_bundle(self):
         from app.fhir_parser import FHIRParser
-        parser = FHIRParser()
-        is_valid, errors, resource_count = parser.validate_bundle(_SAMPLE_BUNDLE)
+        is_valid, errors = FHIRParser.validate_bundle(_SAMPLE_BUNDLE)
         assert is_valid is True
         assert len(errors) == 0
-        assert resource_count == 2
 
     def test_validate_invalid_bundle(self):
         from app.fhir_parser import FHIRParser
-        parser = FHIRParser()
-        is_valid, errors, resource_count = parser.validate_bundle(_INVALID_BUNDLE)
+        is_valid, errors = FHIRParser.validate_bundle(_INVALID_BUNDLE)
         assert is_valid is False
         assert len(errors) > 0
 
-    def test_extract_metadata(self):
+    def test_extract_bundle_resources(self):
         from app.fhir_parser import FHIRParser
-        parser = FHIRParser()
-        metadata = parser.extract_bundle_metadata(_SAMPLE_BUNDLE)
-        assert metadata["bundle_type"] == "transaction"
-        assert metadata["bundle_id"] == "test-bundle-001"
-        assert metadata["resource_count"] == 2
+        resources = FHIRParser.extract_bundle_resources(_SAMPLE_BUNDLE)
+        assert len(resources) == 2
 
     def test_extract_patient_reference(self):
         from app.fhir_parser import FHIRParser
-        parser = FHIRParser()
         resource = _SAMPLE_BUNDLE["entry"][1]["resource"]  # Observation
-        patient_ref = parser.extract_patient_reference(resource)
-        assert patient_ref == "Patient/patient-001"
+        patient_ref = FHIRParser.extract_patient_reference(resource)
+        assert patient_ref == "patient-001"
 
     def test_extract_organization_reference(self):
         from app.fhir_parser import FHIRParser
-        parser = FHIRParser()
-        # Add organization reference to test
         resource_with_org = {
             "resourceType": "Observation",
             "managingOrganization": {"reference": "Organization/org-001"}
         }
-        org_ref = parser.extract_organization_reference(resource_with_org)
-        assert org_ref == "Organization/org-001"
+        org_ref = FHIRParser.extract_organization_reference(resource_with_org)
+        assert org_ref == "org-001"

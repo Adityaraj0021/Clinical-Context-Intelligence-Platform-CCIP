@@ -53,7 +53,7 @@ export default function AdminPortalPage() {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.role !== "admin") return;
     loadLogs(filterAction);
   }, [user, filterAction]);
 

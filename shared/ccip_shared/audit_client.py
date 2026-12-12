@@ -60,15 +60,15 @@ async def emit_audit_event(
         "ip_address": ip_address,
         "details": details or {},
     }
-    event = EventMessage(
-        event_type=f"audit.{action.lower()}",
-        source_service=service_name,
-        tenant_id=UUID(str(tenant_id)) if tenant_id else None,
-        user_id=UUID(str(user_id)) if user_id else None,
-        correlation_id=request_id,
-        payload=payload,
-    )
     try:
+        event = EventMessage(
+            event_type=f"audit.{action.lower()}",
+            source_service=service_name,
+            tenant_id=str(tenant_id) if tenant_id else None,
+            user_id=str(user_id) if user_id else None,
+            correlation_id=request_id,
+            payload=payload,
+        )
         redis = aioredis.from_url(url, decode_responses=True)
         try:
             publisher = EventPublisher(redis)
@@ -107,6 +107,13 @@ class AuditMiddleware(BaseHTTPMiddleware):
             method = request.method.upper()
             action = "READ" if method in ("GET", "HEAD") else "DELETE" if method == "DELETE" else "WRITE"
             outcome = "ALLOW" if response.status_code < 400 else "DENY"
+            patient_id: str | None = request.query_params.get("patient_id")
+            if not patient_id and "/patients/" in path:
+                seg = path.split("/patients/", 1)[1].split("/", 1)[0]
+                try:
+                    patient_id = str(UUID(seg))
+                except ValueError:
+                    patient_id = None
             await emit_audit_event(
                 service_name=self.service_name,
                 action=action,
@@ -114,6 +121,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 tenant_id=tenant_id,
                 user_id=user_id,
                 user_role=user_role,
+                patient_id=patient_id,
                 outcome=outcome,
                 ip_address=request.client.host if request.client else None,
                 request_id=request.headers.get("X-Request-ID"),

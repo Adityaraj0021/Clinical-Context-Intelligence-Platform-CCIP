@@ -161,7 +161,8 @@ class ClinicalDataQualityRetriever:
                 params={"patient_id": str(patient_id), "status": "detected"},
             )
             resp.raise_for_status()
-            result["conflicts"] = resp.json().get("data", [])
+            payload = resp.json().get("data") or {}
+            result["conflicts"] = payload.get("conflicts", []) if isinstance(payload, dict) else payload
         except Exception as e:
             msg = f"clinical_conflicts: {e}"
             logger.warning(f"Could not fetch conflicts: {e}")
@@ -176,7 +177,8 @@ class ClinicalDataQualityRetriever:
                 params={"patient_id": str(patient_id), "status": "active"},
             )
             resp.raise_for_status()
-            result["missing_data"] = resp.json().get("data", [])
+            payload = resp.json().get("data") or {}
+            result["missing_data"] = payload.get("alerts", []) if isinstance(payload, dict) else payload
         except Exception as e:
             msg = f"clinical_missing_data: {e}"
             logger.warning(f"Could not fetch missing data: {e}")

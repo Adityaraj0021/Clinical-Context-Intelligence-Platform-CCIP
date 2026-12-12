@@ -174,7 +174,7 @@ export default function PatientPortalPage() {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.role !== "patient") return;
     patientApi
       .getMyProfile()
       .then((res) => {

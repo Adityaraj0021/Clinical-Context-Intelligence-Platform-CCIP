@@ -93,7 +93,7 @@ export default function PhysicianPortalPage() {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.role !== "physician") return;
     loadPatients();
   }, [user]);
 

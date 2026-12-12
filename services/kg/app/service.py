@@ -32,11 +32,19 @@ class GraphService:
     Syncs clinical entities to Neo4j and manages graph operations.
     """
     
-    def __init__(self, db: AsyncSession, neo4j: Neo4jClient, tenant_id: UUID, user_id: UUID):
+    def __init__(
+        self,
+        db: AsyncSession,
+        neo4j: Neo4jClient,
+        tenant_id: UUID,
+        user_id: UUID,
+        user_role: str = "physician",
+    ):
         self.db = db
         self.neo4j = neo4j
         self.tenant_id = tenant_id
         self.user_id = user_id
+        self.user_role = user_role
         self.http_client = httpx.AsyncClient(timeout=30.0, trust_env=False)
     
     async def close(self):
@@ -162,8 +170,13 @@ class GraphService:
         url = f"{settings.CLINICAL_SERVICE_URL}/api/v1/clinical/entities"
         params = {"patient_id": str(patient_id), "limit": 1000}
         
+        headers = {
+            "X-User-Id": str(self.user_id),
+            "X-Tenant-Id": str(self.tenant_id),
+            "X-User-Role": self.user_role,
+        }
         try:
-            response = await self.http_client.get(url, params=params)
+            response = await self.http_client.get(url, params=params, headers=headers)
             response.raise_for_status()
             data = response.json()
             return data.get("data", [])

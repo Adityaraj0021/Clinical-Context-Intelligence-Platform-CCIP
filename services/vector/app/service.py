@@ -34,11 +34,19 @@ class VectorService:
     - Provides semantic search API
     """
 
-    def __init__(self, db: AsyncSession, qdrant: QdrantService, tenant_id: UUID, user_id: UUID):
+    def __init__(
+        self,
+        db: AsyncSession,
+        qdrant: QdrantService,
+        tenant_id: UUID,
+        user_id: UUID,
+        user_role: str = "physician",
+    ):
         self.db = db
         self.qdrant = qdrant
         self.tenant_id = tenant_id
         self.user_id = user_id
+        self.user_role = user_role
         self.embedder = get_embedder()
         self.http = httpx.AsyncClient(timeout=30.0, trust_env=False)
 
@@ -264,7 +272,6 @@ class VectorService:
 
             job.status = "completed"
             job.completed_at = datetime.now(timezone.utc)
-            stats["patient_id"] = str(patient_id)
             stats["job_id"] = str(job.id)
             return stats
 
@@ -291,8 +298,17 @@ class VectorService:
     async def _fetch_clinical_entities(self, patient_id: UUID) -> List[Dict[str, Any]]:
         """Call Clinical Service to fetch resolved entities."""
         url = f"{settings.CLINICAL_SERVICE_URL}/api/v1/clinical/entities"
+        headers = {
+            "X-User-Id": str(self.user_id),
+            "X-Tenant-Id": str(self.tenant_id),
+            "X-User-Role": self.user_role,
+        }
         try:
-            resp = await self.http.get(url, params={"patient_id": str(patient_id), "limit": 2000})
+            resp = await self.http.get(
+                url,
+                params={"patient_id": str(patient_id), "limit": 100},
+                headers=headers,
+            )
             resp.raise_for_status()
             return resp.json().get("data", [])
         except Exception as e:

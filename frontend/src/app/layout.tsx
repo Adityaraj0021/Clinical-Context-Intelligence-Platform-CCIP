@@ -5,7 +5,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "CCIP — Clinical Context Intelligence Platform",
-  description: "ABDM-Compliant Clinical GraphRAG Synthesizer and Longitudinal Patient Intelligence",
+  description: "ABDM-Aligned Clinical GraphRAG Synthesizer and Longitudinal Patient Intelligence (Sandbox Prototype)",
 };
 
 export default function RootLayout({
@@ -22,7 +22,7 @@ export default function RootLayout({
             {children}
           </main>
           <footer className="bg-white border-t border-slate-200 py-4 text-center text-xs text-slate-500">
-            Clinical Context Intelligence Platform (CCIP) — NHA ABDM M3 Compliant & HIPAA Ready
+            Clinical Context Intelligence Platform (CCIP) — ABDM Sandbox Development Prototype (Not Certified for Production)
           </footer>
         </AuthProvider>
       </body>

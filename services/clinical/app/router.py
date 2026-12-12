@@ -4,6 +4,7 @@ Clinical Service — API Router
 Entity resolution, duplicate detection, conflict management endpoints.
 """
 
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
@@ -63,7 +64,7 @@ async def resolve_entities(
     - Conflict detection
     - Missing data identification
     """
-    service = ClinicalService(db, current_user.tenant_id, current_user.user_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         stats = await service.resolve_entities_for_patient(
             request.patient_id,
@@ -96,7 +97,7 @@ async def list_resolved_entities(
 ):
     """List resolved entities for a patient."""
     await authorize_patient_access(db, current_user, patient_id)
-    service = ClinicalService(db, current_user.tenant_id, current_user.user_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         entities, total = await service.get_resolved_entities(
             patient_id, entity_type, limit, offset
@@ -157,7 +158,7 @@ async def list_duplicates(
     current_user: UserContext = Depends(get_current_user),
 ):
     """List detected duplicates for a patient."""
-    service = ClinicalService(db, current_user.tenant_id, current_user.user_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         duplicates, total = await service.get_duplicates(
             patient_id, status, limit, offset
@@ -235,7 +236,7 @@ async def list_conflicts(
     current_user: UserContext = Depends(get_current_user),
 ):
     """List detected conflicts for a patient."""
-    service = ClinicalService(db, current_user.tenant_id, current_user.user_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         conflicts, total = await service.get_conflicts(
             patient_id, status, limit, offset
@@ -313,7 +314,7 @@ async def list_missing_data_alerts(
     current_user: UserContext = Depends(get_current_user),
 ):
     """List missing data alerts for a patient."""
-    service = ClinicalService(db, current_user.tenant_id, current_user.user_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         alerts, total = await service.get_missing_data_alerts(
             patient_id, status, limit, offset
@@ -452,7 +453,7 @@ async def get_clinical_summary(
         success=True,
         data=ClinicalSummaryResponse(
             patient_id=request.patient_id,
-            summary_generated_at=errors.utcnow(),
+            summary_generated_at=datetime.now(timezone.utc),
             total_entities=total_entities,
             entities_by_type=entities_by_type,
             total_conflicts=total_conflicts,

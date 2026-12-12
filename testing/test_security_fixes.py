@@ -270,3 +270,54 @@ class TestCypherAndXMLGuards:
         malicious_xml = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><ClinicalDocument>&xxe;</ClinicalDocument>'
         with pytest.raises(Exception):
             ET.fromstring(malicious_xml)
+
+
+class TestAuditAndConsentRegressions:
+    @pytest.mark.asyncio
+    async def test_emit_audit_event_accepts_uuid_and_str(self, monkeypatch):
+        from shared.ccip_shared import audit_client
+
+        published = []
+
+        class FakePublisher:
+            def __init__(self, redis):
+                self.redis = redis
+
+            async def publish(self, stream, event):
+                published.append((stream, event))
+
+        class FakeRedis:
+            async def aclose(self):
+                return None
+
+        monkeypatch.setattr(audit_client.aioredis, "from_url", lambda *a, **kw: FakeRedis())
+        monkeypatch.setattr(audit_client, "EventPublisher", FakePublisher)
+
+        ok = await audit_client.emit_audit_event(
+            service_name="fhir-service",
+            action="READ",
+            resource_type="FHIRResource",
+            tenant_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            patient_id=uuid.uuid4(),
+        )
+        assert ok is True
+        assert len(published) == 1
+        assert isinstance(published[0][1].tenant_id, str)
+        assert isinstance(published[0][1].user_id, str)
+
+    @pytest.mark.asyncio
+    async def test_authorize_patient_access_denies_unconsented_physician(self):
+        from fastapi import HTTPException
+        from shared.ccip_shared.auth import authorize_patient_access
+        from shared.ccip_shared.schemas import UserContext, UserRole
+
+        doc = UserContext(user_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=UserRole.PHYSICIAN)
+        mock_res = MagicMock()
+        mock_res.first.return_value = None
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value=mock_res)
+
+        with pytest.raises(HTTPException) as exc:
+            await authorize_patient_access(mock_db, doc, uuid.uuid4())
+        assert exc.value.status_code == 403

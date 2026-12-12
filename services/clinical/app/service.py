@@ -36,10 +36,11 @@ class ClinicalService:
     4. Missing Data: Flag gaps in clinical history
     """
     
-    def __init__(self, db: AsyncSession, tenant_id: UUID, user_id: UUID):
+    def __init__(self, db: AsyncSession, tenant_id: UUID, user_id: UUID, user_role: str = "physician"):
         self.db = db
         self.tenant_id = tenant_id
         self.user_id = user_id
+        self.user_role = user_role
         self.fuzzy_matcher = FuzzyMatcher(threshold=settings.FUZZY_MATCH_THRESHOLD)
         self.http_client = httpx.AsyncClient(timeout=30.0, trust_env=False)
     
@@ -71,8 +72,13 @@ class ClinicalService:
         if resource_type:
             params["resource_type"] = resource_type
         
+        headers = {
+            "X-User-Id": str(self.user_id),
+            "X-Tenant-Id": str(self.tenant_id),
+            "X-User-Role": self.user_role,
+        }
         try:
-            response = await self.http_client.get(url, params=params)
+            response = await self.http_client.get(url, params=params, headers=headers)
             response.raise_for_status()
             data = response.json()
             return data.get("data", {}).get("resources", [])
@@ -204,13 +210,18 @@ class ClinicalService:
         # Extract based on resource type
         if resource_type == "Condition":
             entity.update(self._extract_condition_data(resource_data))
-        elif resource_type == "MedicationStatement":
+        elif resource_type in ("MedicationStatement", "MedicationRequest"):
             entity.update(self._extract_medication_data(resource_data))
         elif resource_type == "Procedure":
             entity.update(self._extract_procedure_data(resource_data))
         elif resource_type == "Observation":
             entity.update(self._extract_observation_data(resource_data))
-        
+        else:
+            return None
+
+        if not entity.get("display_name"):
+            return None
+
         return entity
     
     def _extract_condition_data(self, resource: Dict[str, Any]) -> Dict[str, Any]:
@@ -233,8 +244,8 @@ class ClinicalService:
         }
     
     def _extract_medication_data(self, resource: Dict[str, Any]) -> Dict[str, Any]:
-        """Extract medication data from FHIR MedicationStatement resource."""
-        medication = resource.get("medicationCodeableConcept", {})
+        """Extract medication data from FHIR MedicationStatement/MedicationRequest resource."""
+        medication = (resource.get("medication") or {}).get("concept") or resource.get("medicationCodeableConcept", {})
         coding = medication.get("coding", [{}])[0] if medication.get("coding") else {}
         
         dosage = resource.get("dosage", [{}])[0] if resource.get("dosage") else {}
@@ -425,9 +436,27 @@ class ClinicalService:
         match: MatchResult
     ):
         """Create entity link between source resource and resolved entity."""
+        src_id = UUID(entity_data["resource_id"])
+        existing = (
+            await self.db.execute(
+                select(EntityLink).where(
+                    EntityLink.resolved_entity_id == resolved_entity_id,
+                    EntityLink.source_resource_id == src_id,
+                )
+            )
+        ).scalar_one_or_none()
+        link_meta = {
+            "onset_date": entity_data["onset_date"].isoformat() if entity_data.get("onset_date") else None,
+            "status": entity_data.get("status"),
+            "dosage": (entity_data.get("normalized_data") or {}).get("dosage"),
+        }
+        if existing:
+            existing.metadata_ = link_meta
+            return
+
         link = EntityLink(
             resolved_entity_id=resolved_entity_id,
-            source_resource_id=UUID(entity_data["resource_id"]),
+            source_resource_id=src_id,
             source_resource_type=entity_data["resource_type"],
             source_organization_id=entity_data.get("organization_id"),
             source_organization_name=fhir_resource.get("source_organization_name"),
@@ -436,7 +465,8 @@ class ClinicalService:
             match_reason=match.match_reason,
             is_primary=match.similarity_score == 1.0,  # Perfect match is primary
             status="active",
-            linked_by="fuzzy_matcher_v1"
+            linked_by="fuzzy_matcher_v1",
+            metadata_=link_meta,
         )
         self.db.add(link)
     
@@ -450,13 +480,18 @@ class ClinicalService:
         
         Returns list of detected duplicates.
         """
-        # Get all resolved entities for patient
-        stmt = select(ResolvedEntity).where(
-            and_(
-                ResolvedEntity.tenant_id == self.tenant_id,
-                ResolvedEntity.patient_id == patient_id,
-                ResolvedEntity.status == "active"
+        await self.db.flush()
+        # Get all resolved entities for patient (populate_existing ensures fresh entity_links)
+        stmt = (
+            select(ResolvedEntity)
+            .where(
+                and_(
+                    ResolvedEntity.tenant_id == self.tenant_id,
+                    ResolvedEntity.patient_id == patient_id,
+                    ResolvedEntity.status == "active"
+                )
             )
+            .execution_options(populate_existing=True)
         )
         result = await self.db.execute(stmt)
         entities = result.scalars().all()
@@ -512,6 +547,46 @@ class ClinicalService:
             self.db.add(duplicate)
             duplicates.append(duplicate)
         
+        # Also detect duplicate source links grouped under the same ResolvedEntity
+        for entity in entities:
+            links = list(entity.entity_links or [])
+            if len(links) >= 2:
+                for i in range(len(links) - 1):
+                    l1, l2 = links[i], links[i + 1]
+                    if l1.source_resource_id == l2.source_resource_id:
+                        continue
+                    existing_dup = (
+                        await self.db.execute(
+                            select(Duplicate).where(
+                                Duplicate.tenant_id == self.tenant_id,
+                                Duplicate.patient_id == patient_id,
+                                Duplicate.resource_1_id == l1.source_resource_id,
+                                Duplicate.resource_2_id == l2.source_resource_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if existing_dup:
+                        continue
+                    dup = Duplicate(
+                        tenant_id=self.tenant_id,
+                        patient_id=patient_id,
+                        resource_1_id=l1.source_resource_id,
+                        resource_2_id=l2.source_resource_id,
+                        resource_type=l1.source_resource_type,
+                        org_1_id=l1.source_organization_id,
+                        org_2_id=l2.source_organization_id,
+                        is_cross_hospital=(l1.source_organization_id != l2.source_organization_id),
+                        similarity_score=l2.confidence_score or 1.0,
+                        similarity_method=l2.match_method or "entity_link",
+                        matching_fields=["display_name", "standard_code"],
+                        differing_fields=[],
+                        comparison_data={},
+                        status="pending",
+                        detection_algorithm="fuzzy_matcher_v1",
+                    )
+                    self.db.add(dup)
+                    duplicates.append(dup)
+
         return duplicates
     
     # =========================================================================
@@ -524,14 +599,19 @@ class ClinicalService:
         
         Returns list of detected conflicts.
         """
+        await self.db.flush()
         # Get resolved entities with multiple links (multiple sources)
-        stmt = select(ResolvedEntity).where(
-            and_(
-                ResolvedEntity.tenant_id == self.tenant_id,
-                ResolvedEntity.patient_id == patient_id,
-                ResolvedEntity.source_count > 1,
-                ResolvedEntity.status == "active"
+        stmt = (
+            select(ResolvedEntity)
+            .where(
+                and_(
+                    ResolvedEntity.tenant_id == self.tenant_id,
+                    ResolvedEntity.patient_id == patient_id,
+                    ResolvedEntity.source_count > 1,
+                    ResolvedEntity.status == "active"
+                )
             )
+            .execution_options(populate_existing=True)
         )
         result = await self.db.execute(stmt)
         entities = result.scalars().all()
@@ -553,7 +633,7 @@ class ClinicalService:
             return conflicts
         
         # Compare dates
-        dates = [link.metadata_.get("onset_date") for link in links if link.metadata_.get("onset_date")]
+        dates = [ (link.metadata_ or {}).get("onset_date") for link in links if (link.metadata_ or {}).get("onset_date") ]
         if len(set(dates)) > 1:
             conflict = Conflict(
                 tenant_id=entity.tenant_id,
@@ -570,6 +650,47 @@ class ClinicalService:
             )
             self.db.add(conflict)
             conflicts.append(conflict)
+
+        # Compare clinical statuses
+        statuses = [ (link.metadata_ or {}).get("status") for link in links if (link.metadata_ or {}).get("status") ]
+        if len(set(statuses)) > 1:
+            conflict = Conflict(
+                tenant_id=entity.tenant_id,
+                patient_id=entity.patient_id,
+                resolved_entity_id=entity.id,
+                conflict_type="status",
+                field_name="status",
+                conflicting_values={"statuses": statuses},
+                severity="high",
+                clinical_impact="high",
+                description=f"Conflicting status values reported for {entity.display_name}: {statuses}",
+                status="open",
+                detection_algorithm="rule_based_v1",
+            )
+            self.db.add(conflict)
+            conflicts.append(conflict)
+
+        # Compare dosages
+        dosages = [ str((link.metadata_ or {}).get("dosage")) for link in links if (link.metadata_ or {}).get("dosage") is not None ]
+        if len(set(dosages)) > 1:
+            conflict = Conflict(
+                tenant_id=entity.tenant_id,
+                patient_id=entity.patient_id,
+                resolved_entity_id=entity.id,
+                conflict_type="dosage",
+                field_name="dosage",
+                conflicting_values={"dosages": dosages},
+                severity="high",
+                clinical_impact="high",
+                description=f"Conflicting dosages reported for {entity.display_name}: {dosages}",
+                status="open",
+                detection_algorithm="rule_based_v1",
+            )
+            self.db.add(conflict)
+            conflicts.append(conflict)
+
+        if conflicts:
+            entity.has_conflicts = True
         
         return conflicts
     
@@ -652,7 +773,7 @@ class ClinicalService:
         query = query.limit(limit).offset(offset).order_by(Duplicate.detected_at.desc())
         result = await self.db.execute(query)
         duplicates = result.scalars().all()
-        
+
         return duplicates, total or 0
     
     async def get_conflicts(

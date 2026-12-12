@@ -233,9 +233,24 @@ class PatientService:
         tenant_id: uuid.UUID,
         query: str | None = None,
         limit: int = 20,
+        consented_to_user_id: uuid.UUID | None = None,
     ) -> list[PatientProfileResponse]:
         """List or search patient profiles within the tenant."""
         stmt = select(PatientProfile).where(PatientProfile.tenant_id == tenant_id)
+        if consented_to_user_id is not None:
+            now = datetime.now(timezone.utc)
+            consent_exists = (
+                select(Consent.id)
+                .where(
+                    Consent.patient_id == PatientProfile.id,
+                    Consent.tenant_id == tenant_id,
+                    Consent.status == "granted",
+                    or_(Consent.granted_to_user_id.is_(None), Consent.granted_to_user_id == consented_to_user_id),
+                    or_(Consent.expiry_at.is_(None), Consent.expiry_at > now),
+                )
+                .exists()
+            )
+            stmt = stmt.where(consent_exists)
         if query and query.strip():
             term = f"%{query.strip()}%"
             stmt = stmt.where(
@@ -294,7 +309,7 @@ class PatientService:
 
         meta = dict(profile.metadata_ or {})
         ins = dict(meta.get("insurance") or {})
-        if not ins.get("company_name"):
+        if not (ins.get("company_name") or ins.get("provider") or ins.get("policy_number")):
             raise NotFoundError("No insurance policy on file for this patient")
         ins["verification_status"] = "staff_verified"
         ins["verified_by"] = str(verifier_id)

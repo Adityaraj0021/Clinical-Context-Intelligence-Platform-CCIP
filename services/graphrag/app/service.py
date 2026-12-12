@@ -289,9 +289,10 @@ class GraphRAGService:
 
         citations = self._build_citations(subgraph, timeline, meds, vector_matches)
         valid_ids = {f"E{i+1}" for i in range(len(citations))}
-        if answer:
+        uncertainties: List[str] = []
+        if summary_text:
             import re as _re
-            referenced = set(_re.findall(r"\[E\d+\]", answer))
+            referenced = set(_re.findall(r"\[E\d+\]", summary_text))
             unknown = [r for r in referenced if r.strip("[]") not in valid_ids]
             if unknown:
                 uncertainties.append(f"Unverified citation IDs referenced by model: {', '.join(sorted(unknown))}")

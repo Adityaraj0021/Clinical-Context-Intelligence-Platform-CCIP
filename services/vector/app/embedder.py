@@ -138,22 +138,69 @@ class LocalEmbedder:
         return "local"
 
 
-def get_embedder() -> OpenAIEmbedder | LocalEmbedder:
+class DevHashEmbedder:
+    """
+    Lightweight deterministic hash-based embedder for local/dev environments
+    when neither an OpenAI key nor sentence-transformers is available.
+    """
+
+    def __init__(self, dimensions: int | None = None):
+        self.dimensions = dimensions or settings.EMBEDDING_DIMENSIONS
+
+    def _encode_one(self, text: str) -> List[float]:
+        import math
+        import re
+
+        vec = [0.0] * self.dimensions
+        tokens = re.findall(r"[a-z0-9]+", _truncate_text(text).lower())
+        if not tokens:
+            vec[0] = 1.0
+            return vec
+        for tok in tokens:
+            digest = hashlib.sha256(tok.encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:4], "little") % self.dimensions
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[idx] += sign
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [v / norm for v in vec]
+
+    async def embed_one(self, text: str) -> List[float]:
+        return self._encode_one(text)
+
+    async def embed_batch(self, texts: List[str]) -> List[List[float]]:
+        return [self._encode_one(t) for t in texts]
+
+    @property
+    def model_name(self) -> str:
+        return "dev-hash-embedder"
+
+    @property
+    def provider(self) -> str:
+        return "dev-hash"
+
+
+def get_embedder() -> OpenAIEmbedder | LocalEmbedder | DevHashEmbedder:
     """
     Factory — returns the configured embedder.
 
-    Falls back to local if OPENAI_API_KEY is not set,
-    regardless of EMBEDDING_PROVIDER setting.
+    Falls back to LocalEmbedder if sentence-transformers is installed, or
+    DevHashEmbedder in development when OPENAI_API_KEY is not set.
     """
+    import importlib.util
+
     provider = settings.EMBEDDING_PROVIDER.lower()
-    if provider == "openai":
-        if not settings.OPENAI_API_KEY:
-            logger.warning(
-                "EMBEDDING_PROVIDER=openai but OPENAI_API_KEY not set. Falling back to local embedder."
-            )
-            return LocalEmbedder()
+    if provider == "openai" and settings.OPENAI_API_KEY:
         return OpenAIEmbedder()
-    return LocalEmbedder()
+    if provider == "openai":
+        logger.warning(
+            "EMBEDDING_PROVIDER=openai but OPENAI_API_KEY not set. Falling back to local embedder."
+        )
+    if importlib.util.find_spec("sentence_transformers") is not None:
+        return LocalEmbedder()
+    logger.warning(
+        "sentence-transformers not installed; using deterministic DevHashEmbedder fallback."
+    )
+    return DevHashEmbedder()
 
 
 # Module-level singleton — instantiated at import time

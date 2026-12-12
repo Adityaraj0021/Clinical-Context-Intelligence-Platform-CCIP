@@ -73,15 +73,31 @@ def create_health_router(
         results: dict[str, Any] = {}
         overall = "ok"
 
-        for name, check_fn in _checks.items():
+        if callable(_checks):
             try:
-                healthy = await check_fn()
-                results[name] = "ok" if healthy else "degraded"
-                if not healthy:
-                    overall = "degraded"
+                res = await _checks()
+                if isinstance(res, dict):
+                    results.update(res)
+                    for val in res.values():
+                        if isinstance(val, str) and val.lower() in ("unhealthy", "degraded", "error"):
+                            overall = "degraded"
+                else:
+                    results["check"] = "ok" if res else "degraded"
+                    if not res:
+                        overall = "degraded"
             except Exception as exc:
-                results[name] = f"error: {exc}"
+                results["custom"] = f"error: {exc}"
                 overall = "unhealthy"
+        else:
+            for name, check_fn in _checks.items():
+                try:
+                    healthy = await check_fn()
+                    results[name] = "ok" if healthy else "degraded"
+                    if not healthy:
+                        overall = "degraded"
+                except Exception as exc:
+                    results[name] = f"error: {exc}"
+                    overall = "unhealthy"
 
         return HealthStatus(
             status=overall,

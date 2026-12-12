@@ -21,23 +21,32 @@ logger = logging.getLogger("ccip.fhir.minio")
 
 class MinIOClient:
     """MinIO client for storing FHIR documents."""
-    
+
     def __init__(self):
-        self.client = Minio(
-            settings.MINIO_ENDPOINT,
-            access_key=settings.MINIO_ACCESS_KEY,
-            secret_key=settings.MINIO_SECRET_KEY,
-            secure=settings.MINIO_USE_SSL,
-        )
+        self._client: Minio | None = None
+        self._bucket_checked = False
         self.bucket = settings.MINIO_BUCKET
-        self._ensure_bucket()
-    
+
+    @property
+    def client(self) -> Minio:
+        if self._client is None:
+            self._client = Minio(
+                settings.MINIO_ENDPOINT,
+                access_key=settings.MINIO_ACCESS_KEY,
+                secret_key=settings.MINIO_SECRET_KEY,
+                secure=settings.MINIO_USE_SSL,
+            )
+        return self._client
+
     def _ensure_bucket(self):
         """Ensure the bucket exists."""
+        if self._bucket_checked:
+            return
         try:
             if not self.client.bucket_exists(self.bucket):
                 self.client.make_bucket(self.bucket)
                 logger.info(f"Created MinIO bucket: {self.bucket}")
+            self._bucket_checked = True
         except S3Error as e:
             logger.error(f"Failed to create/check bucket: {e}")
             raise
@@ -69,6 +78,7 @@ class MinIOClient:
         bundle_stream = BytesIO(bundle_bytes)
         
         try:
+            self._ensure_bucket()
             # Upload to MinIO
             self.client.put_object(
                 self.bucket,
@@ -98,6 +108,7 @@ class MinIOClient:
         object_name = f"documents/{timestamp}/{document_id}/{safe_name}"
         stream = BytesIO(file_bytes)
         try:
+            self._ensure_bucket()
             self.client.put_object(
                 self.bucket,
                 object_name,

@@ -82,8 +82,9 @@ async def custom_health_check() -> dict:
 
     # PostgreSQL
     try:
+        from sqlalchemy import text
         async with engine.connect() as conn:
-            await conn.execute("SELECT 1")
+            await conn.execute(text("SELECT 1"))
         checks["postgresql"] = "healthy"
     except Exception as e:
         logger.error(f"PostgreSQL health check failed: {e}")

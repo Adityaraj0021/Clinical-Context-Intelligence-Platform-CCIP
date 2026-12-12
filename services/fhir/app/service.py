@@ -475,6 +475,12 @@ class FHIRService:
         # Extract references
         patient_ref = fhir_parser.extract_patient_reference(resource_data)
         org_ref = fhir_parser.extract_organization_reference(resource_data)
+        parsed_patient_id: uuid.UUID | None = None
+        if patient_ref:
+            try:
+                parsed_patient_id = uuid.UUID(str(patient_ref))
+            except ValueError:
+                parsed_patient_id = None
         
         # Extract metadata
         metadata = fhir_parser.extract_metadata(resource_data)
@@ -495,6 +501,8 @@ class FHIRService:
             existing_resource.bundle_id = bundle_id
             existing_resource.metadata_ = metadata
             existing_resource.status = "active"
+            if parsed_patient_id is not None:
+                existing_resource.patient_id = parsed_patient_id
             logger.info(f"Updated existing resource: {resource_type}/{fhir_id}")
         else:
             # Create new resource
@@ -503,6 +511,7 @@ class FHIRService:
                 bundle_id=bundle_id,
                 resource_type=resource_type,
                 fhir_id=fhir_id,
+                patient_id=parsed_patient_id,
                 resource_data=resource_data,
                 organization_id=organization_id,
                 source_system=source_system,
@@ -603,26 +612,27 @@ class FHIRService:
         patient_id: uuid.UUID,
         skip: int = 0,
         limit: int = 100,
+        resource_type: str | None = None,
     ) -> tuple[list[FHIRResourceResponse], int]:
         """List all resources for a specific patient."""
+        conditions = [
+            FHIRResource.tenant_id == tenant_id,
+            FHIRResource.patient_id == patient_id,
+            FHIRResource.status == "active",
+        ]
+        if resource_type:
+            conditions.append(FHIRResource.resource_type == resource_type)
+
         # Count
         count_result = await self.db.execute(
-            select(func.count()).select_from(FHIRResource).where(
-                FHIRResource.tenant_id == tenant_id,
-                FHIRResource.patient_id == patient_id,
-                FHIRResource.status == "active",
-            )
+            select(func.count()).select_from(FHIRResource).where(*conditions)
         )
         total = count_result.scalar()
         
         # Query
         result = await self.db.execute(
             select(FHIRResource)
-            .where(
-                FHIRResource.tenant_id == tenant_id,
-                FHIRResource.patient_id == patient_id,
-                FHIRResource.status == "active",
-            )
+            .where(*conditions)
             .order_by(FHIRResource.resource_type, FHIRResource.ingested_at.desc())
             .offset(skip)
             .limit(limit)

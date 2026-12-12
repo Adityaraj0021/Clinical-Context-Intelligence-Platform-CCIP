@@ -293,24 +293,49 @@ async def test_update_profile_empty_body(patient_client: AsyncClient, created_pr
 # ============================================================================
 
 @pytest.mark.asyncio
-async def test_physician_can_get_patient_by_id(patient_client: AsyncClient, physician_client: AsyncClient, created_profile):
+async def test_physician_can_get_patient_by_id(patient_client: AsyncClient, created_profile):
     patient_id = created_profile["id"]
-    response = await physician_client.get(f"/api/v1/patients/{patient_id}")
+    # Without consent, physician must be denied
+    app.dependency_overrides[get_current_user] = _override_physician_user
+    denied_resp = await patient_client.get(f"/api/v1/patients/{patient_id}")
+    assert denied_resp.status_code == 403
+
+    # Grant consent as patient
+    app.dependency_overrides[get_current_user] = _override_patient_user
+    c_resp = await patient_client.post("/api/v1/patients/consents", json={
+        "granted_to_user_id": str(_TEST_PHYSICIAN_ID),
+        "consent_type": "data_access",
+        "purpose": "treatment",
+    })
+    assert c_resp.status_code == 200
+    consent_id = c_resp.json()["data"]["id"]
+    g_resp = await patient_client.put(f"/api/v1/patients/consents/{consent_id}", json={"status": "granted"})
+    assert g_resp.status_code == 200
+
+    # With consent, physician can read profile
+    app.dependency_overrides[get_current_user] = _override_physician_user
+    response = await patient_client.get(f"/api/v1/patients/{patient_id}")
     assert response.status_code == 200
     assert response.json()["data"]["first_name"] == "Raj"
 
 
 @pytest.mark.asyncio
-async def test_admin_can_get_patient_by_id(patient_client: AsyncClient, admin_client: AsyncClient, created_profile):
+async def test_admin_can_get_patient_by_id(patient_client: AsyncClient, created_profile):
     patient_id = created_profile["id"]
-    response = await admin_client.get(f"/api/v1/patients/{patient_id}")
+    app.dependency_overrides[get_current_user] = _override_admin_user
+    response = await patient_client.get(f"/api/v1/patients/{patient_id}")
     assert response.status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_get_nonexistent_patient_by_id(physician_client: AsyncClient):
+async def test_get_nonexistent_patient_by_id(patient_client: AsyncClient):
     fake_id = str(uuid.uuid4())
-    response = await physician_client.get(f"/api/v1/patients/{fake_id}")
+    # Physician without consent gets 403; admin gets 404
+    app.dependency_overrides[get_current_user] = _override_physician_user
+    phys_resp = await patient_client.get(f"/api/v1/patients/{fake_id}")
+    assert phys_resp.status_code == 403
+    app.dependency_overrides[get_current_user] = _override_admin_user
+    response = await patient_client.get(f"/api/v1/patients/{fake_id}")
     assert response.status_code == 404
 
 
@@ -558,4 +583,4 @@ async def test_cross_tenant_isolation_get_profile_by_id(patient_client: AsyncCli
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as other_tenant_client:
         response = await other_tenant_client.get(f"/api/v1/patients/{patient_id}")
-        assert response.status_code == 404
+        assert response.status_code in (403, 404)

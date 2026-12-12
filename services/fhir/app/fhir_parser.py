@@ -6,6 +6,7 @@ Validates and parses FHIR R4 resources using fhir.resources library.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -110,8 +111,8 @@ class FHIRParser:
             if bundle.entry:
                 for entry in bundle.entry:
                     if entry.resource:
-                        # Convert resource to dict
-                        resource_dict = entry.resource.dict(exclude_none=True)
+                        # Convert resource to JSON-serializable dict (dates/datetimes as ISO strings)
+                        resource_dict = json.loads(entry.resource.json(exclude_none=True))
                         resources.append(resource_dict)
             
             logger.info(f"Extracted {len(resources)} resources from bundle")
