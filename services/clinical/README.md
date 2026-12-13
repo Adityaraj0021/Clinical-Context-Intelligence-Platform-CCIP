@@ -24,12 +24,12 @@ The Clinical Service resolves and deduplicates clinical entities across multiple
 
 ### Key Features
 
-- **Entity Resolution:** Match and link clinical entities (conditions, medications, procedures) across organizations
-- **Fuzzy Matching:** Handle name variations, abbreviations, and different coding systems (ICD-10, SNOMED, LOINC, RxNorm)
-- **Duplicate Detection:** Identify redundant or duplicate clinical records
-- **Conflict Detection:** Flag contradictory data across sources
-- **Missing Data Identification:** Detect gaps in patient's clinical history
-- **Confidence Scoring:** Quantify uncertainty in entity resolution
+- **Entity Resolution:** Match and link clinical entities (`condition`, `medication`, `procedure`, `observation`) across organizations with `sourceTrust`, `review_state`, and `sensitivity_category` tagging
+- **Indian FDC & AYUSH Safety Engine:** Many-to-many Fixed-Dose Combination ingredient decomposition (`Telma-H`, `Glycomet-GP`, `Ecosprin-AV`, `Pan-D`, `Augmentin`, `Combiflam`, `Metolar-H`) + AYUSH–Allopathy interaction rules with explicit uncertainty/references
+- **Cross-Lab Unit Normalization & Velocity Alerts:** Canonical LOINC unit conversion (`mmol/L`, `umol/L`, `g/L` → `mg/dL`, `g/dL`), `hospital_verified` same-sample deduplication, 2021 CKD-EPI eGFR, and acute Creatinine/Hemoglobin/Glucose velocity alerts
+- **Open-Loop Follow-Up Closure:** Extract advised investigations from `ServiceRequest`/`CarePlan`/notes, auto-close on matching incoming `Observation`/`DiagnosticReport`, and dispatch overdue nudges via `notification-service`
+- **Fuzzy Matching & Conflict/Duplicate Detection:** Multi-algorithm matching, duplicate detection, and conflict flagging across sources
+- **Consent Filtering:** Enforces `authorize_patient_access` and `ConsentScope` stigma/date exclusions before returning entities
 
 ### Supported Entity Types
 
@@ -475,6 +475,17 @@ Test fuzzy matching for an entity (utility endpoint).
   }
 }
 ```
+
+---
+
+### 12. Terminology, Medication Safety, Lab Intelligence & Open Loops
+
+- **POST** `/terminology/normalize?term=...&category=medication|observation|condition` — Normalizes Indian brands/FDCs/AYUSH herbs, labs, and conditions (returns decomposed `ingredients`)
+- **POST** `/medications/safety-check` (alias `/medication-safety`) — Checks `medications` (plus optional `patient_id` active entities) & `allergies` for hidden FDC duplicate ingredients, drug–drug & AYUSH–allopathy interactions, and allergy contraindications
+- **GET** `/patients/{patient_id}/lab-intelligence` — Returns unit-normalized observations, same-sample deduplicated values, 2021 CKD-EPI eGFR, and organ-trend velocity alerts
+- **POST** `/patients/{patient_id}/open-loops/close` — Closes open `MissingDataAlert` loops matching an incoming `Observation` or `DiagnosticReport`
+
+*Schema note:* Alembic migration `002_open_loops_and_unit_norm.py` adds `source_trust`, `review_state`, `sensitivity_category` on `resolved_entities` and open-loop tracking columns (`normalized_code`, `code_system`, `risk_tier`, `due_at`, `order_resource_id`, `nudge_count`, `last_nudged_at`) on `missing_data_alerts`.
 
 ---
 

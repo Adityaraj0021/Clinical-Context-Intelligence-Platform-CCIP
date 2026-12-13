@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import uuid
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from sqlalchemy import String, cast, or_, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,7 @@ from shared.ccip_shared.errors import NotFoundError, ConflictError, ForbiddenErr
 
 from app.models import PatientProfile, Consent
 from app.schemas import (
+    CaregiverDelegationRequest,
     PatientProfileCreate,
     PatientProfileUpdate,
     PatientProfileResponse,
@@ -171,6 +173,8 @@ class PatientService:
             consent_type=data.consent_type,
             purpose=data.purpose,
             hi_types=data.hi_types,
+            excluded_categories=data.excluded_categories,
+            caregiver_permissions=data.caregiver_permissions,
             date_range_from=data.date_range_from,
             date_range_to=data.date_range_to,
             expiry_at=data.expiry_at,
@@ -227,6 +231,99 @@ class PatientService:
         await self.db.commit()
         await self.db.refresh(consent)
         return self._consent_to_response(consent)
+
+    async def create_caregiver_delegation(
+        self,
+        user_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        data: CaregiverDelegationRequest,
+    ) -> ConsentResponse:
+        """Grant expiring proxy caregiver access to an authorized family member/caregiver user."""
+        profile = (
+            await self.db.execute(
+                select(PatientProfile).where(
+                    PatientProfile.user_id == user_id,
+                    PatientProfile.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not profile:
+            raise NotFoundError("Patient profile not found")
+
+        now = datetime.now(timezone.utc)
+        consent = Consent(
+            tenant_id=tenant_id,
+            patient_id=profile.id,
+            granted_to_user_id=data.caregiver_user_id,
+            consent_type="caregiver",
+            purpose="CAREGIVER_PROXY",
+            hi_types=["Prescription", "DiagnosticReport", "DischargeSummary"],
+            excluded_categories=data.excluded_categories,
+            caregiver_permissions={
+                "relationship": data.relationship,
+                "can_view_schedules": data.can_view_schedules,
+                "can_receive_reminders": data.can_receive_reminders,
+                "can_view_consents": data.can_view_consents,
+            },
+            expiry_at=now + timedelta(days=data.expires_in_days),
+            status="granted",
+            granted_at=now,
+        )
+        self.db.add(consent)
+        await self.db.commit()
+        await self.db.refresh(consent)
+        return self._consent_to_response(consent)
+
+    async def list_caregiver_delegations(self, user_id: uuid.UUID, tenant_id: uuid.UUID) -> list[ConsentResponse]:
+        profile = (
+            await self.db.execute(
+                select(PatientProfile).where(
+                    PatientProfile.user_id == user_id,
+                    PatientProfile.tenant_id == tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not profile:
+            raise NotFoundError("Patient profile not found")
+        rows = (
+            await self.db.execute(
+                select(Consent)
+                .where(
+                    Consent.patient_id == profile.id,
+                    Consent.consent_type == "caregiver",
+                )
+                .order_by(Consent.created_at.desc())
+            )
+        ).scalars().all()
+        return [self._consent_to_response(c) for c in rows]
+
+    async def list_delegated_dependents(self, caregiver_user_id: uuid.UUID, tenant_id: uuid.UUID) -> list[dict[str, Any]]:
+        """List patient profiles that have actively delegated caregiver access to caregiver_user_id."""
+        now = datetime.now(timezone.utc)
+        rows = (
+            await self.db.execute(
+                select(Consent, PatientProfile)
+                .join(PatientProfile, PatientProfile.id == Consent.patient_id)
+                .where(
+                    Consent.tenant_id == tenant_id,
+                    Consent.consent_type == "caregiver",
+                    Consent.granted_to_user_id == caregiver_user_id,
+                    Consent.status == "granted",
+                    or_(Consent.expiry_at.is_(None), Consent.expiry_at > now),
+                )
+            )
+        ).all()
+        return [
+            {
+                "patient_id": str(prof.id),
+                "patient_name": f"{prof.first_name} {prof.last_name or ''}".strip(),
+                "consent_id": str(c.id),
+                "expiry_at": c.expiry_at.isoformat() if c.expiry_at else None,
+                "permissions": c.caregiver_permissions or {},
+                "excluded_categories": c.excluded_categories or [],
+            }
+            for c, prof in rows
+        ]
 
     async def list_patients(
         self,
@@ -354,6 +451,11 @@ class PatientService:
             granted_to_org_id=consent.granted_to_org_id,
             consent_type=consent.consent_type,
             purpose=consent.purpose,
+            hi_types=list(consent.hi_types or []),
+            excluded_categories=list(consent.excluded_categories or []),
+            caregiver_permissions=dict(consent.caregiver_permissions or {}),
+            date_range_from=consent.date_range_from,
+            date_range_to=consent.date_range_to,
             status=consent.status,
             expiry_at=consent.expiry_at,
             granted_at=consent.granted_at,

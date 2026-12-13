@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     VECTOR_SERVICE_URL: str = "http://vector-service:8007"
     CLINICAL_SERVICE_URL: str = "http://clinical-service:8005"
     PATIENT_SERVICE_URL: str = "http://patient-service:8002"
+    FHIR_SERVICE_URL: str = "http://fhir-service:8004"
+    NOTIFICATION_SERVICE_URL: str = "http://notification-service:8010"
 
     # Retrieval parameters
     MAX_GRAPH_DEPTH: int = 2

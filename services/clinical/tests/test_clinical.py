@@ -471,3 +471,140 @@ class TestFuzzyMatcher:
         result = matcher.match_entities(entity1, entity2)
         assert result.similarity_score >= 0.85
         assert "code" in result.matched_fields or "display_name" in " ".join(result.matched_fields)
+
+
+@pytest.mark.asyncio
+async def test_terminology_normalize_fdc_and_safety_endpoints(physician_client: AsyncClient):
+    """P1: Test FDC ingredient decomposition and AYUSH/allopathy medication safety endpoints."""
+    norm_res = await physician_client.post(
+        "/api/v1/clinical/terminology/normalize",
+        params={"term": "Telma-H 40mg OD", "category": "medication"},
+    )
+    assert norm_res.status_code == 200
+    ndata = norm_res.json()["data"]
+    assert ndata["is_fdc"] is True
+    assert [i["canonical_name"] for i in ndata["ingredients"]] == ["Telmisartan", "Hydrochlorothiazide"]
+
+    safety_res = await physician_client.post(
+        "/api/v1/clinical/medications/safety-check",
+        json={
+            "medications": ["Telma-H 40mg", "Telmisartan 40mg", "Thyronorm 50mcg", "Ashwagandha"],
+            "allergies": ["Sulfa"],
+        },
+    )
+    assert safety_res.status_code == 200
+    sdata = safety_res.json()["data"]
+    types = {a["alert_type"] for a in sdata["alerts"]}
+    assert "duplicate_therapy" in types
+    assert "ayush_interaction" in types
+    assert "allergy" in types
+
+
+@pytest.mark.asyncio
+async def test_lab_intelligence_endpoint(physician_client: AsyncClient, monkeypatch):
+    """P2: Test unit normalization, same-sample dedup, eGFR & velocity alerts endpoint."""
+    from app.service import ClinicalService
+
+    async def fake_fhir_resources(self, patient_id, resource_type=None):
+        return [
+            {
+                "id": str(uuid.uuid4()),
+                "resource_type": "Observation",
+                "source_organization_name": "City Lab",
+                "ingested_at": "2026-10-01T09:00:00+00:00",
+                "resource_data": {
+                    "code": {"text": "Serum Creatinine"},
+                    "valueString": "88.4 umol/L",
+                    "effectiveDateTime": "2026-10-01",
+                    "sourceTrust": "hospital_verified",
+                },
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "resource_type": "Observation",
+                "source_organization_name": "Metro Lab",
+                "ingested_at": "2026-10-03T09:00:00+00:00",
+                "resource_data": {
+                    "code": {"text": "Serum Creatinine"},
+                    "valueString": "1.9 mg/dL",
+                    "effectiveDateTime": "2026-10-03",
+                    "sourceTrust": "hospital_verified",
+                },
+            },
+        ]
+
+    monkeypatch.setattr(ClinicalService, "get_fhir_resources_for_patient", fake_fhir_resources)
+    res = await physician_client.get(f"/api/v1/clinical/patients/{_TEST_PATIENT_ID}/lab-intelligence")
+    assert res.status_code == 200
+    payload = res.json()["data"]
+    assert payload["deduplicated_count"] == 2
+    assert len(payload["velocity_alerts"]) == 1
+    assert payload["velocity_alerts"][0]["direction"] == "rapid_rise"
+
+
+@pytest.mark.asyncio
+async def test_clinical_service_unified_terminology_normalization():
+    """Verify ClinicalService normalizes labs (CLNtk->BHTS), conditions (SNOMED), and meds (CDCI) cleanly."""
+    import httpx
+    from ccip_shared.terminology import (
+        BHTSClient,
+        CLNtkClient,
+        CDCI_SYSTEM,
+        LOINC_SYSTEM,
+        SNOMED_CT_SYSTEM,
+        TerminologySettings,
+        UnifiedTerminologyClient,
+    )
+    from app.service import ClinicalService
+
+    def clntk_handler(request: httpx.Request) -> httpx.Response:
+        if "timeout" in request.url.params.get("q", "").lower():
+            raise httpx.ConnectError("CLNtk down", request=request)
+        return httpx.Response(
+            200,
+            json={"results": [{"loinc_num": "2345-7", "long_common_name": "Glucose [Mass/volume] in Serum or Plasma"}]},
+        )
+
+    def bhts_handler(request: httpx.Request) -> httpx.Response:
+        filt = request.url.params.get("filter", "")
+        if "Telma" in filt or "Metformin" in filt:
+            code, sys_uri, disp = "CDCI-500", CDCI_SYSTEM, "Metformin Hydrochloride 500mg"
+        elif "timeout" in filt.lower():
+            raise httpx.ReadTimeout("BHTS timeout", request=request)
+        else:
+            code, sys_uri, disp = "38341003", SNOMED_CT_SYSTEM, "Hypertensive disorder"
+        return httpx.Response(
+            200,
+            json={"resourceType": "ValueSet", "expansion": {"contains": [{"system": sys_uri, "code": code, "display": disp}]}},
+        )
+
+    t_settings = TerminologySettings(ENABLE_BHTS=True, ENABLE_CLNTK=True, TERMINOLOGY_MAX_RETRIES=0, TERMINOLOGY_RETRY_BASE_SECONDS=0.0)
+    term_client = UnifiedTerminologyClient(
+        settings=t_settings,
+        clntk_client=CLNtkClient(base_url="http://clntk.mock", max_retries=0, retry_base_seconds=0.0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(clntk_handler))),
+        bhts_client=BHTSClient(base_url="https://bhts.mock/fhir", max_retries=0, retry_base_seconds=0.0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(bhts_handler))),
+    )
+
+    async with _TestSessionLocal() as session:
+        svc = ClinicalService(session, _TEST_TENANT_ID, _TEST_USER_ID, terminology_client=term_client)
+        try:
+            obs = await svc._normalize_entity_terminology({"entity_type": "observation", "display_name": "Fasting Glucose", "normalized_data": {}})
+            assert obs["standard_code"] == "2345-7"
+            assert obs["standard_system"] == LOINC_SYSTEM
+            assert obs["normalized_data"]["canonical_terminology"]["provider"] == "clntk"
+
+            cond = await svc._normalize_entity_terminology({"entity_type": "condition", "display_name": "Hypertension", "normalized_data": {}})
+            assert cond["standard_code"] == "38341003"
+            assert cond["standard_system"] == SNOMED_CT_SYSTEM
+
+            med = await svc._normalize_entity_terminology({"entity_type": "medication", "display_name": "Telma-H 40mg", "normalized_data": {}})
+            assert med["standard_code"] == "CDCI-500"
+            assert med["standard_system"] == CDCI_SYSTEM
+            assert med["normalized_data"]["is_fdc"] is True
+
+            # Offline / timeout fallback must never crash or fabricate code
+            offline = await svc._normalize_entity_terminology({"entity_type": "observation", "display_name": "Timeout Marker", "normalized_data": {}})
+            assert offline.get("standard_code") is None
+            assert offline["normalized_data"]["terminology_status"] == "unavailable"
+        finally:
+            await svc.close()

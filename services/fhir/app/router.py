@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.ccip_shared.auth import authorize_patient_access, get_current_user, require_role
+from shared.ccip_shared.auth import authorize_patient_access, extract_break_glass_reason, get_current_user, require_role
 from shared.ccip_shared.schemas import StandardResponse, UserContext, UserRole
 
 from app.database import get_db
@@ -82,6 +83,64 @@ async def upload_document(
         message="Document verified and ingested successfully",
         data=result,
     )
+
+
+class PrescriptionReviewItem(BaseModel):
+    medication: str | None = None
+    dosage_text: str | None = None
+
+
+class PrescriptionReviewRequest(BaseModel):
+    approve: bool = True
+    medications: list[PrescriptionReviewItem] = Field(default_factory=list)
+
+
+@router.get("/documents/review-queue", response_model=StandardResponse)
+async def list_document_review_queue(
+    patient_id: uuid.UUID | None = Query(None),
+    user: UserContext = Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """List quarantined unverified_draft prescriptions/documents awaiting side-by-side clinician review."""
+    if patient_id is not None:
+        await authorize_patient_access(db, user, patient_id)
+    service = FHIRService(db)
+    items = await service.list_review_queue(user.tenant_id, patient_id=patient_id)
+    return StandardResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/documents/{bundle_id}/attachment")
+async def get_document_attachment(
+    bundle_id: uuid.UUID,
+    user: UserContext = Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch original MinIO attachment bytes for side-by-side prescription review."""
+    service = FHIRService(db)
+    data, content_type, filename = await service.get_bundle_attachment(user.tenant_id, bundle_id)
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
+@router.post("/documents/{bundle_id}/review", response_model=StandardResponse)
+async def review_quarantined_document(
+    bundle_id: uuid.UUID,
+    payload: PrescriptionReviewRequest,
+    user: UserContext = Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Confirm or correct a quarantined prescription draft and promote it to KG/Clinical certainty."""
+    service = FHIRService(db)
+    result = await service.review_prescription_bundle(
+        user=user,
+        bundle_id=bundle_id,
+        approve=payload.approve,
+        medications=[m.model_dump() for m in payload.medications],
+    )
+    return StandardResponse(message="Document review recorded", data=result)
 
 
 @router.post("/documents/{bundle_id}/verify", response_model=StandardResponse)
@@ -175,17 +234,28 @@ async def get_resource_by_fhir_id(
 @router.get("/patients/{patient_id}/resources", response_model=StandardResponse)
 async def list_patient_resources(
     patient_id: uuid.UUID,
+    request: Request,
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     resource_type: str | None = Query(None, description="Optional filter by FHIR resource type"),
     user: UserContext = Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT)),
     db: AsyncSession = Depends(get_db),
 ):
-    """List all FHIR resources for a specific patient."""
-    await authorize_patient_access(db, user, patient_id)
+    """List all FHIR resources for a specific patient (filtered by stigma-safe consent scope)."""
+    decision = await authorize_patient_access(
+        db,
+        user,
+        patient_id,
+        break_glass_reason=extract_break_glass_reason(request),
+    )
     service = FHIRService(db)
     resources, total = await service.list_resources_by_patient(
-        user.tenant_id, patient_id, skip, limit, resource_type=resource_type
+        user.tenant_id,
+        patient_id,
+        skip,
+        limit,
+        resource_type=resource_type,
+        consent_scope=getattr(decision, "scope", None),
     )
     response = ResourceListResponse(
         resources=resources,
@@ -194,6 +264,50 @@ async def list_patient_resources(
         page_size=limit,
     )
     return StandardResponse(data=response.model_dump(mode="json"))
+
+
+class PreAuthRequest(BaseModel):
+    patient_id: uuid.UUID
+    icd10_code: str = Field(..., min_length=2, max_length=20)
+    organization_id: uuid.UUID | None = None
+
+
+@router.post("/preauth/check", response_model=StandardResponse)
+async def check_preauth_evidence(
+    payload: PreAuthRequest,
+    user: UserContext = Depends(require_role(UserRole.HOSPITAL_ADMIN, UserRole.PHYSICIAN, UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Verify PM-JAY / TPA cashless pre-authorization evidence readiness."""
+    await authorize_patient_access(db, user, payload.patient_id)
+    service = FHIRService(db)
+    dossier = await service.check_or_export_preauth(
+        user,
+        patient_id=payload.patient_id,
+        icd10_code=payload.icd10_code,
+        organization_id=payload.organization_id,
+        export_audit=False,
+    )
+    return StandardResponse(data=dossier)
+
+
+@router.post("/preauth/export", response_model=StandardResponse)
+async def export_preauth_dossier(
+    payload: PreAuthRequest,
+    user: UserContext = Depends(require_role(UserRole.HOSPITAL_ADMIN, UserRole.PHYSICIAN, UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Export an audit-stamped PM-JAY / TPA pre-authorization evidence dossier manifest."""
+    await authorize_patient_access(db, user, payload.patient_id)
+    service = FHIRService(db)
+    dossier = await service.check_or_export_preauth(
+        user,
+        patient_id=payload.patient_id,
+        icd10_code=payload.icd10_code,
+        organization_id=payload.organization_id,
+        export_audit=True,
+    )
+    return StandardResponse(message="Audit-stamped TPA dossier exported", data=dossier)
 
 
 # ============================================================================

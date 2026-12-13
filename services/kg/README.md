@@ -49,6 +49,7 @@ Clinical Service  ──► kg-service (FastAPI:8006)
 | `Observation` | `observation_id`, `name`, `code`, `value` | LOINC observation/lab |
 | `Encounter` | `encounter_id`, `date` | Hospital visit |
 | `Organization` | `org_id`, `name` | Healthcare facility |
+| `InvestigationOrder` | `order_id`, `name`, `code`, `status`, `risk_tier` | Open/closed diagnostic follow-up loop |
 
 ---
 
@@ -65,8 +66,12 @@ Clinical Service  ──► kg-service (FastAPI:8006)
 | `PRESCRIBED_FOR` | Medication → Condition | — |
 | `INDICATES` | Observation → Condition | — |
 | `TREATED_AT` | Encounter → Organization | — |
+| `ADVISED_INVESTIGATION` | Patient → InvestigationOrder | `status`, `risk_tier` |
+| `FULFILLED_BY` | InvestigationOrder → Observation | `fulfilled_at` |
 | `FOLLOWED_BY` | Any → Any | Temporal sequence |
 | `CAUSED_BY` | Any → Any | Causal relationship |
+
+> **Quarantine & Consent Filtering:** `_sync_fhir_resources_to_neo4j` excludes `review_state = 'unverified_draft'` records, and patient graph/timeline/medication queries enforce `ConsentScope` (`sensitivity_category` exclusions & date bounds) inside Cypher `WHERE` predicates (overridden only by Break-Glass access).
 
 ---
 

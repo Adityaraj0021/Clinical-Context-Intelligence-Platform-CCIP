@@ -51,6 +51,8 @@ The Patient Service manages all patient-related data including:
    - `expiry_at` - Consent expiration
    - `status` - requested, granted, denied, revoked
    - `abdm_consent_id`, `abdm_consent_artifact` (JSONB)
+   - `excluded_categories` (JSONB) — Stigma-safe exclusions (`mental_health`, `hiv_sti`, `tuberculosis`, `reproductive_obgyn`)
+   - `caregiver_permissions` (JSONB) — Scoped proxy delegation flags & relationship (added in Alembic `002`)
    - `granted_at`, `revoked_at`, timestamps
 
 ## API Endpoints
@@ -420,9 +422,9 @@ services/patient/
 
 ### Consent Types
 
-- **`data_share`** - Share health information
-- **`care_context`** - Share care context (ABDM-specific)
-- **`subscription`** - Subscribe to health updates
+- **`data_access` / `data_share`** — Share health information with time windows & stigma-safe `excluded_categories`
+- **`abdm_hip` / `abdm_hiu`** — ABDM Health Information Provider / User consents
+- **`caregiver`** — Expiring family caregiver proxy delegation (`POST /api/v1/patients/caregivers`, `GET /api/v1/patients/caregivers`, `GET /api/v1/patients/caregivers/delegated-to-me`, `DELETE /api/v1/patients/caregivers/{consent_id}`)
 
 ### Consent Status Lifecycle
 
@@ -501,8 +503,7 @@ pytest tests/ --cov=app --cov-report=html
 ```
 
 ### Test Summary
-- **Total Tests:** 10
-- **Coverage:** ~75%
+- **Total Tests:** 37 passing (including caregiver proxy delegation & stigma-safe `excluded_categories`)
 - **Test Framework:** pytest with pytest-asyncio
 
 ### Test Cases

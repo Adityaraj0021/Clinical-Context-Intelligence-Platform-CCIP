@@ -192,3 +192,37 @@ class TestPromptsAndSchemas:
         assert c.source_type == "graph"
         assert c.confidence == 0.99
 
+
+class TestOPDBriefERCardAndVernacular:
+    @pytest.mark.asyncio
+    async def test_opd_30sec_brief_and_er_golden_hour_card(self, mock_db, mock_llm):
+        svc = GraphRAGService(db=mock_db, tenant_id=TENANT_ID, user_id=USER_ID, llm_client=mock_llm)
+        svc.graph_retriever.get_patient_subgraph = AsyncMock(return_value={"nodes": [{"labels": ["Condition"], "name": "CAD"}], "relationships": []})
+        svc.graph_retriever.get_condition_timeline = AsyncMock(return_value=[{"condition": "CAD", "code": "I25", "onset_date": "2024-01-01", "status": "active"}])
+        svc.graph_retriever.get_medication_history = AsyncMock(return_value=[{"medication": "Warfarin", "dosage": "5mg", "status": "active"}])
+        svc.vector_retriever.search_patient_vectors = AsyncMock(return_value=[])
+        svc.quality_retriever.get_data_quality_context = AsyncMock(return_value={"conflicts": [], "missing_data": []})
+        svc._fetch_patient_profile = AsyncMock(return_value={"blood_group": "O+", "emergency_contacts": [{"name": "Asha", "phone": "9999999999"}]})
+        svc._fetch_fhir_resources = AsyncMock(return_value=[
+            {"resource_type": "AllergyIntolerance", "resource_data": {"code": {"text": "Penicillin"}, "sourceTrust": "hospital_verified"}},
+            {"resource_type": "Observation", "resource_data": {"code": {"text": "Serum Creatinine"}, "valueString": "1.6 mg/dL", "interpretation": [{"text": "High"}], "sourceTrust": "hospital_verified"}, "ingested_at": "2026-10-05"},
+        ])
+
+        opd_resp = await svc.summarize_patient(SummarizeRequest(patient_id=PATIENT_ID, specialty="cardiology", profile="opd_30sec"))
+        assert opd_resp.profile == "opd_30sec"
+        assert len(opd_resp.opd_sections) == 4
+
+        with patch("app.service.emit_audit_event", new_callable=AsyncMock) as audit_mock:
+            er_resp = await svc.summarize_patient(
+                SummarizeRequest(patient_id=PATIENT_ID, specialty="emergency", profile="er_5sec", break_glass_reason="ER Trauma"),
+                break_glass_invoked=True,
+                break_glass_reason="ER Trauma",
+            )
+            audit_mock.assert_called_once()
+            assert er_resp.break_glass_invoked is True
+            assert er_resp.er_card is not None
+            assert er_resp.er_card.blood_group == "O+"
+            assert any("Warfarin" in m for m in er_resp.er_card.active_anticoagulants_and_insulin)
+            assert any("Penicillin" in a for a in er_resp.er_card.drug_allergies)
+        await svc.close()
+

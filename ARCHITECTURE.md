@@ -1,9 +1,9 @@
 # System Architecture
 **Clinical Context Intelligence Platform (CCIP)**
 
-**Version:** 0.1.0  
-**Last Updated:** 2026-11-01  
-**Status:** Foundation Phase Complete
+**Version:** 0.2.0  
+**Last Updated:** 2026-12-13  
+**Status:** All 12 Microservices, Next.js Portals & P0–P4 Clinical Intelligence Features Implemented (Development Prototype — Not ABDM-Certified)
 
 ---
 
@@ -142,19 +142,17 @@ The Clinical Context Intelligence Platform is an **ABDM-compliant healthcare dat
 ---
 
 #### 3. **Patient Service** (:8002)
-**Purpose:** Patient profile and consent management
+**Purpose:** Patient profile, caregiver proxy delegation, and stigma-safe consent management
 
 **Responsibilities:**
-- Patient demographic management
+- Patient demographic management & 3-tier identity/insurance verification locking
 - ABHA ID linking
-- Consent creation and management
+- Granular consent management (time-bounded `date_range_from`/`to`, `hi_types`, stigma-safe `excluded_categories`)
+- Expiring family caregiver delegation (`consent_type="caregiver"`, `caregiver_permissions`)
 - Emergency contact storage
-- Cross-hospital patient identifiers
 
-**Database:** PostgreSQL (`patient_schema`)  
-**Models:** PatientProfile, Consent
-
-**API Endpoints:** 8 endpoints
+**Database:** PostgreSQL (`patient_schema`, Alembic `001` + `002`)  
+**Models:** `PatientProfile`, `Consent`
 
 ---
 
@@ -165,43 +163,41 @@ The Clinical Context Intelligence Platform is an **ABDM-compliant healthcare dat
 - Hospital/clinic registration
 - Department/ward management
 - Staff member management
-- External identifiers (ABDM facility ID)
+- External identifiers (ABDM HFR/HIP/HIU facility ID)
 - Capacity tracking (beds, ICU)
 
 **Database:** PostgreSQL (`organization_schema`)  
-**Models:** Organization, Department, StaffMember, OrganizationIdentifier
-
-**API Endpoints:** 13 endpoints
+**Models:** `Organization`, `Department`, `StaffMember`, `OrganizationIdentifier`
 
 ---
 
-### Clinical Services (Pending)
+### Clinical & AI Services (Implemented)
 
 #### 5. **FHIR Service** (:8004)
-**Purpose:** FHIR R4 resource ingestion and storage
+**Purpose:** FHIR R4 bundle & multi-format document ingestion, 3-tier OCR/VLM parsing, quarantine review queue, and PM-JAY pre-auth evidence assembly
 
 **Responsibilities:**
-- FHIR bundle validation and parsing
-- Resource storage (PostgreSQL + MinIO)
-- Clinical entity extraction
-- Provenance tracking
-- ABDM-compliant extensions
+- FHIR bundle validation and parsing (`fhir.resources`)
+- 3-tier OCR/VLM document pipeline (`pymupdf`/`pypdf` → `rapidocr-onnxruntime` + `pypdfium2` → VLM behind `ccip_shared.llm_policy` validated with Pydantic `StructuredPrescriptionExtraction`)
+- `sourceTrust` tagging (`hospital_verified` vs `patient_self_uploaded`) and `unverified_draft` quarantine for handwritten/low-confidence prescriptions with side-by-side clinician review queue
+- Stigma-safe category/date pre-retrieval filtering via `ConsentScope`
+- PM-JAY / TPA cashless pre-authorization gap checker & audit-stamped SHA-256 dossier manifest export
 
-**Database:** PostgreSQL (`fhir_schema`), MinIO  
-**Supported Resources:** Patient, Encounter, Condition, Observation, Medication, Procedure, DiagnosticReport
+**Database:** PostgreSQL (`fhir_schema`, Alembic `001` + `002`), MinIO  
+**Supported Resources:** Patient, Encounter, Condition, Observation, MedicationRequest, MedicationStatement, Procedure, DiagnosticReport, DocumentReference, ServiceRequest, CarePlan
 
 ---
 
 #### 6. **Clinical Service** (:8005)
-**Purpose:** Entity resolution and quality assessment
+**Purpose:** Entity resolution, Indian FDC/AYUSH safety, unit normalization, velocity alerts & open-loop closure
 
 **Responsibilities:**
-- Cross-hospital entity resolution
-- Duplicate record detection
-- Conflicting data identification
-- Missing data identification
-- Uncertainty quantification
-- Clinical entity linking
+- Cross-hospital entity resolution & fuzzy matching
+- Many-to-many Indian FDC ingredient decomposition (`Telma-H`, `Glycomet-GP`, `Ecosprin-AV`, `Pan-D`) & AYUSH–Allopathy interaction checks
+- Cross-lab LOINC unit normalization (`mmol/L`/`umol/L`/`g/L` → canonical units), `sourceTrust`-aware same-sample deduplication, 2021 CKD-EPI eGFR, and organ-trend velocity alerts
+- Diagnostic & referral open-loop follow-up extraction (`ServiceRequest`/`CarePlan`/notes) with automatic cross-center closure and overdue nudging
+
+**Database:** PostgreSQL (`clinical_schema`, Alembic `001` + `002`)
 
 ---
 
@@ -209,45 +205,38 @@ The Clinical Context Intelligence Platform is an **ABDM-compliant healthcare dat
 **Purpose:** Temporal clinical knowledge graph
 
 **Responsibilities:**
-- Neo4j graph construction from FHIR
-- Temporal relationships (conditions over time)
-- Cross-hospital entity merging
-- Provenance metadata
-- Cypher query API
+- Neo4j graph construction from verified FHIR & Clinical entities (excluding `unverified_draft` resources)
+- Temporal relationships (`HAS_CONDITION`, `TAKES_MEDICATION`, `UNDERWENT_PROCEDURE`, `HAS_OBSERVATION`, `ADVISED_INVESTIGATION`, `FULFILLED_BY`)
+- Stigma-safe `sensitivity_category` and date-window Cypher `WHERE` pre-filtering
+- Cross-hospital entity merging & Cypher query API
 
-**Database:** Neo4j  
-**Node Types:** Patient, Condition, Medication, Procedure, Observation, Encounter  
-**Relationships:** HAS_CONDITION, PRESCRIBED, UNDERWENT, MEASURED_BY
+**Database:** Neo4j, PostgreSQL (`kg_schema`)
 
 ---
 
 #### 8. **Vector Service** (:8007)
-**Purpose:** Semantic embeddings and search
+**Purpose:** Semantic embeddings and stigma-safe search
 
 **Responsibilities:**
-- Embedding generation (OpenAI/local)
-- Vector storage in Qdrant
-- Semantic search API
-- Hybrid search (vector + metadata)
-- Batch embedding jobs
+- Embedding generation (OpenAI / local fallback)
+- Vector storage in Qdrant with `sensitivity_category` and `clinical_date` payload tagging
+- Semantic & hybrid search enforcing Qdrant `Filter(must=..., must_not=...)` stigma exclusions before retrieval
 
-**Database:** Qdrant
+**Database:** Qdrant, PostgreSQL (`vector_schema`)
 
 ---
 
 #### 9. **GraphRAG Service** (:8008)
-**Purpose:** LLM-based clinical summarization
+**Purpose:** Clinical intelligence synthesis, OPD/ER briefs & vernacular schedules
 
 **Responsibilities:**
-- Multi-hop graph retrieval
-- Vector search integration
-- Clinical summarization with LLMs
-- Evidence-backed answers
-- Specialty-specific context
-- Missing data reporting
-- LLM provider abstraction
+- Multi-hop graph retrieval + vector search + clinical conflict/missing-data context (`status="open"`)
+- `opd_30sec` 4-block OPD brief and deterministic `er_5sec` Golden-Hour ER Card
+- Emergency Break-Glass access audit & patient alert dispatch
+- Zero-hallucination vernacular prescription schedules (`en`, `hi`, `mr`, `ta`, `bn`, `te`) strictly from verified entities
+- Outbound PHI redaction & LLM provider policy enforcement via `ccip_shared.llm_policy`
 
-**Dependencies:** KG Service, Vector Service  
+**Dependencies:** KG Service, Vector Service, Clinical Service, Patient Service, FHIR Service, Notification Service  
 **LLM Providers:** OpenAI, Anthropic
 
 ---

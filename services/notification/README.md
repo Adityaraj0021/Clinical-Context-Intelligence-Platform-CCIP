@@ -48,6 +48,8 @@ Clinical / FHIR / ABDM Services
 | `CLINICAL_ALERT` | Medication conflicts, critical lab alerts, contradictory data | Physicians & Specialists |
 | `CONSENT_REQUEST` | ABDM M3 consent request dispatched to patient | Patients |
 | `MISSING_DATA_REMINDER` | Reminders for overdue chronic disease monitoring panels | Care Teams & Patients |
+| `OVERDUE_CRITICAL_FOLLOWUP` | Risk-tiered escalation when an open diagnostic loop passes `due_at` | Care Teams & Patients |
+| `BREAK_GLASS_ALERT` | Immediate alert when Emergency Break-Glass access is invoked | Patient & Emergency Contacts |
 | `GENERAL_NOTICE` | Generic notifications and system status updates | All Users |
 
 ---

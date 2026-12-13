@@ -72,11 +72,15 @@ export interface GraphRAGQueryResponse {
 export interface GraphRAGSummaryResponse {
   patient_id: string;
   specialty: string;
+  profile?: string;
   summary_text: string;
   key_findings: string[];
   active_conditions: string[];
   current_medications: string[];
   missing_data_alerts: string[];
+  opd_sections?: Array<{ title: string; items: string[] }>;
+  er_card?: any;
+  break_glass_invoked?: boolean;
   citations: Citation[];
   llm_model: string;
   generated_at: string;

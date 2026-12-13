@@ -21,6 +21,7 @@ from app.neo4j_client import Neo4jClient
 from app.models import GraphSyncJob, GraphNode
 from app.graph_schema import NodeType, RelationshipType, get_cypher_for_constraints
 from shared.ccip_shared.logging import get_logger
+from shared.ccip_shared.policy import ConsentScope, classify_sensitivity_category
 
 logger = get_logger(__name__)
 
@@ -145,6 +146,9 @@ class GraphService:
 
             # 5. Sync directly from fhir_schema.fhir_resources (documents, labs, conditions, medications)
             await self._sync_fhir_resources_to_neo4j(patient_id, stats)
+
+            # 6. Sync open/closed diagnostic investigation loops (ADVISED_INVESTIGATION / FULFILLED_BY)
+            await self._sync_open_loops_to_neo4j(patient_id, patient_node_id, stats)
             
             # Update sync job - success
             sync_job.status = "completed"
@@ -224,6 +228,8 @@ class GraphService:
             "name": entity.get("display_name", "Unknown"),
             "code": entity.get("standard_code"),
             "system": entity.get("standard_system"),
+            "sensitivity_category": entity.get("sensitivity_category")
+            or classify_sensitivity_category(entity.get("standard_code"), entity.get("display_name")),
             "confidence_score": entity.get("confidence_score", 1.0),
             "source_count": entity.get("source_count", 1),
             "status": entity.get("status", "active"),
@@ -325,13 +331,15 @@ class GraphService:
         return 0
 
     async def _sync_fhir_resources_to_neo4j(self, patient_id: UUID, stats: Dict[str, int]) -> None:
-        """Idempotently MERGE DocumentReference, Observation, Condition, and MedicationRequest nodes from fhir_schema."""
+        """Idempotently MERGE verified DocumentReference, Observation, Condition, and MedicationRequest nodes from fhir_schema."""
         rows = (
             await self.db.execute(
                 text(
-                    "SELECT bundle_id, resource_type, fhir_id, resource_data, source_organization_name, ingested_at "
+                    "SELECT bundle_id, resource_type, fhir_id, resource_data, source_organization_name, ingested_at, "
+                    "review_state, sensitivity_category, source_trust "
                     "FROM fhir_schema.fhir_resources "
                     "WHERE tenant_id = :tid AND patient_id = :pid AND is_deleted = false "
+                    "AND COALESCE(review_state, 'verified') != 'unverified_draft' "
                     "ORDER BY ingested_at ASC"
                 ),
                 {"tid": str(self.tenant_id), "pid": str(patient_id)},
@@ -467,6 +475,77 @@ class GraphService:
                 stats["nodes_created"] += 2
                 stats["relationships_created"] += 2
 
+    async def _sync_open_loops_to_neo4j(
+        self,
+        patient_id: UUID,
+        patient_node_id: str,
+        stats: Dict[str, int],
+    ) -> None:
+        """Sync advised investigation open/closed loops as ADVISED_INVESTIGATION and FULFILLED_BY edges."""
+        try:
+            rows = (
+                await self.db.execute(
+                    text(
+                        "SELECT id, expected_field, normalized_code, risk_tier, status, due_at, found_resource_id, resolved_at "
+                        "FROM clinical_schema.missing_data_alerts "
+                        "WHERE tenant_id = :tid AND patient_id = :pid"
+                    ),
+                    {"tid": str(self.tenant_id), "pid": str(patient_id)},
+                )
+            ).mappings().all()
+        except Exception as exc:
+            logger.debug("Open-loop sync query skipped: %s", exc)
+            return
+
+        pid_str = str(patient_id)
+        tid_str = str(self.tenant_id)
+        for row in rows:
+            order_id = str(row["id"])
+            name = row["expected_field"] or "Investigation"
+            code = row["normalized_code"] or ""
+            status = row["status"] or "open"
+            risk_tier = row["risk_tier"] or "routine"
+            await self.neo4j.execute_write(
+                """
+                MATCH (p:Patient {patient_id: $pid, tenant_id: $tid})
+                MERGE (io:InvestigationOrder {order_id: $oid, tenant_id: $tid})
+                SET io.name = $name,
+                    io.code = $code,
+                    io.status = $status,
+                    io.risk_tier = $risk_tier
+                MERGE (p)-[r:ADVISED_INVESTIGATION]->(io)
+                SET r.status = $status, r.risk_tier = $risk_tier
+                """,
+                {
+                    "pid": pid_str,
+                    "tid": tid_str,
+                    "oid": order_id,
+                    "name": name,
+                    "code": code,
+                    "status": status,
+                    "risk_tier": risk_tier,
+                },
+            )
+            stats["nodes_created"] += 1
+            stats["relationships_created"] += 1
+
+            if status == "found" and row.get("found_resource_id"):
+                await self.neo4j.execute_write(
+                    """
+                    MATCH (io:InvestigationOrder {order_id: $oid, tenant_id: $tid})
+                    MERGE (obs:Observation {fhir_id: $obs_ref, tenant_id: $tid})
+                    MERGE (io)-[f:FULFILLED_BY]->(obs)
+                    SET f.fulfilled_at = $fulfilled_at
+                    """,
+                    {
+                        "oid": order_id,
+                        "tid": tid_str,
+                        "obs_ref": str(row["found_resource_id"]),
+                        "fulfilled_at": row["resolved_at"].isoformat() if row.get("resolved_at") else None,
+                    },
+                )
+                stats["relationships_created"] += 1
+
             elif rtype == "Condition":
                 cond_name = (rdata.get("code") or {}).get("text") or "Condition"
                 await self.neo4j.execute_write(
@@ -510,6 +589,77 @@ class GraphService:
                 stats["entities_processed"] += 1
                 stats["nodes_created"] += 2
                 stats["relationships_created"] += 2
+
+    async def _sync_open_loops_to_neo4j(
+        self,
+        patient_id: UUID,
+        patient_node_id: str,
+        stats: Dict[str, int],
+    ) -> None:
+        """Sync advised investigation open/closed loops as ADVISED_INVESTIGATION and FULFILLED_BY edges."""
+        try:
+            rows = (
+                await self.db.execute(
+                    text(
+                        "SELECT id, expected_field, normalized_code, risk_tier, status, due_at, found_resource_id, resolved_at "
+                        "FROM clinical_schema.missing_data_alerts "
+                        "WHERE tenant_id = :tid AND patient_id = :pid"
+                    ),
+                    {"tid": str(self.tenant_id), "pid": str(patient_id)},
+                )
+            ).mappings().all()
+        except Exception as exc:
+            logger.debug("Open-loop sync query skipped: %s", exc)
+            return
+
+        pid_str = str(patient_id)
+        tid_str = str(self.tenant_id)
+        for row in rows:
+            order_id = str(row["id"])
+            name = row["expected_field"] or "Investigation"
+            code = row["normalized_code"] or ""
+            status = row["status"] or "open"
+            risk_tier = row["risk_tier"] or "routine"
+            await self.neo4j.execute_write(
+                """
+                MATCH (p:Patient {patient_id: $pid, tenant_id: $tid})
+                MERGE (io:InvestigationOrder {order_id: $oid, tenant_id: $tid})
+                SET io.name = $name,
+                    io.code = $code,
+                    io.status = $status,
+                    io.risk_tier = $risk_tier
+                MERGE (p)-[r:ADVISED_INVESTIGATION]->(io)
+                SET r.status = $status, r.risk_tier = $risk_tier
+                """,
+                {
+                    "pid": pid_str,
+                    "tid": tid_str,
+                    "oid": order_id,
+                    "name": name,
+                    "code": code,
+                    "status": status,
+                    "risk_tier": risk_tier,
+                },
+            )
+            stats["nodes_created"] += 1
+            stats["relationships_created"] += 1
+
+            if status == "found" and row.get("found_resource_id"):
+                await self.neo4j.execute_write(
+                    """
+                    MATCH (io:InvestigationOrder {order_id: $oid, tenant_id: $tid})
+                    MERGE (obs:Observation {fhir_id: $obs_ref, tenant_id: $tid})
+                    MERGE (io)-[f:FULFILLED_BY]->(obs)
+                    SET f.fulfilled_at = $fulfilled_at
+                    """,
+                    {
+                        "oid": order_id,
+                        "tid": tid_str,
+                        "obs_ref": str(row["found_resource_id"]),
+                        "fulfilled_at": row["resolved_at"].isoformat() if row.get("resolved_at") else None,
+                    },
+                )
+                stats["relationships_created"] += 1
     
     async def _track_graph_node(self, neo4j_element_id: str, node_type: str, source_entity_id: UUID):
         """Track node in PostgreSQL metadata."""
@@ -531,15 +681,12 @@ class GraphService:
         self,
         patient_id: UUID,
         max_depth: int = 2,
-        entity_types: Optional[List[str]] = None
+        entity_types: Optional[List[str]] = None,
+        consent_scope: Optional[ConsentScope] = None,
     ) -> Dict[str, Any]:
         """
-        Get patient's clinical knowledge graph.
-        
-        Returns:
-            Graph with nodes and relationships
+        Get patient's clinical knowledge graph, pre-filtered by stigma/date consent scope.
         """
-        # Find patient node elementId
         patient_rows = await self.neo4j.execute_query(
             """
             MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})
@@ -553,58 +700,136 @@ class GraphService:
             return {"nodes": [], "relationships": []}
 
         patient_node_id = patient_rows[0]["id"]
-        
-        # Traverse graph
         graph = await self.neo4j.traverse_graph(
             start_node_id=patient_node_id,
             max_depth=max_depth
         )
-        
+
+        if consent_scope is not None:
+            filtered_nodes = [
+                n for n in graph.get("nodes", [])
+                if "Patient" in (n.get("labels") or [])
+                or consent_scope.is_item_allowed(
+                    code=n.get("code"),
+                    text_blob=n.get("name"),
+                    sensitivity_category=n.get("sensitivity_category"),
+                    recorded_at=n.get("onset_date") or n.get("report_date"),
+                )
+            ]
+            allowed_ids = {n.get("id") for n in filtered_nodes if n.get("id")}
+            filtered_rels = [
+                r for r in graph.get("relationships", [])
+                if (not allowed_ids or (r.get("start") in allowed_ids and r.get("end") in allowed_ids))
+            ]
+            return {"nodes": filtered_nodes, "relationships": filtered_rels}
+
         return graph
-    
-    async def get_condition_timeline(self, patient_id: UUID) -> List[Dict[str, Any]]:
-        """
-        Get chronological timeline of conditions for a patient.
-        
-        Returns:
-            List of conditions ordered by onset date
-        """
-        cypher = """
-        MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})-[r:HAS_CONDITION]->(c:Condition)
-        WHERE r.onset_date IS NOT NULL
-        RETURN c.name as condition, c.code as code, r.onset_date as onset_date, r.status as status
-        ORDER BY r.onset_date DESC
-        """
-        
-        params = {
-            "patient_id": str(patient_id),
-            "tenant_id": str(self.tenant_id)
-        }
-        
+
+    async def get_condition_timeline(
+        self,
+        patient_id: UUID,
+        consent_scope: Optional[ConsentScope] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get chronological timeline of conditions, enforcing stigma/time-window predicates inside Cypher."""
+        excluded = list(consent_scope.excluded_categories) if consent_scope else []
+        date_from = consent_scope.date_from if consent_scope else None
+        date_to = consent_scope.date_to if consent_scope else None
+
+        if consent_scope is not None and (excluded or date_from or date_to):
+            cypher = """
+            MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})-[r:HAS_CONDITION]->(c:Condition)
+            WHERE r.onset_date IS NOT NULL
+              AND (c.sensitivity_category IS NULL OR NOT c.sensitivity_category IN $excluded_categories)
+              AND ($date_from IS NULL OR left(toString(r.onset_date), 10) >= left($date_from, 10))
+              AND ($date_to IS NULL OR left(toString(r.onset_date), 10) <= left($date_to, 10))
+            RETURN c.name as condition, c.code as code, c.sensitivity_category as sensitivity_category,
+                   r.onset_date as onset_date, r.status as status
+            ORDER BY r.onset_date DESC
+            """
+            params = {
+                "patient_id": str(patient_id),
+                "tenant_id": str(self.tenant_id),
+                "excluded_categories": excluded,
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+        else:
+            cypher = """
+            MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})-[r:HAS_CONDITION]->(c:Condition)
+            WHERE r.onset_date IS NOT NULL
+            RETURN c.name as condition, c.code as code, r.onset_date as onset_date, r.status as status
+            ORDER BY r.onset_date DESC
+            """
+            params = {
+                "patient_id": str(patient_id),
+                "tenant_id": str(self.tenant_id),
+            }
+
         results = await self.neo4j.execute_cypher(cypher, params)
+        if consent_scope is not None:
+            results = [
+                r for r in results
+                if consent_scope.is_item_allowed(
+                    code=r.get("code"),
+                    text_blob=r.get("condition"),
+                    sensitivity_category=r.get("sensitivity_category"),
+                    recorded_at=r.get("onset_date"),
+                )
+            ]
         return results
-    
-    async def get_medication_history(self, patient_id: UUID) -> List[Dict[str, Any]]:
-        """
-        Get medication history for a patient.
-        
-        Returns:
-            List of medications with dates
-        """
-        cypher = """
-        MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})-[r:TAKES_MEDICATION]->(m:Medication)
-        WHERE r.start_date IS NOT NULL
-        RETURN m.name as medication, m.code as code, r.start_date as start_date, 
-               r.status as status, m.dosage as dosage
-        ORDER BY r.start_date DESC
-        """
-        
-        params = {
-            "patient_id": str(patient_id),
-            "tenant_id": str(self.tenant_id)
-        }
-        
+
+    async def get_medication_history(
+        self,
+        patient_id: UUID,
+        consent_scope: Optional[ConsentScope] = None,
+    ) -> List[Dict[str, Any]]:
+        """Get medication history, enforcing stigma/time-window predicates inside Cypher."""
+        excluded = list(consent_scope.excluded_categories) if consent_scope else []
+        date_from = consent_scope.date_from if consent_scope else None
+        date_to = consent_scope.date_to if consent_scope else None
+
+        if consent_scope is not None and (excluded or date_from or date_to):
+            cypher = """
+            MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})-[r:TAKES_MEDICATION]->(m:Medication)
+            WHERE r.start_date IS NOT NULL
+              AND (m.sensitivity_category IS NULL OR NOT m.sensitivity_category IN $excluded_categories)
+              AND ($date_from IS NULL OR left(toString(r.start_date), 10) >= left($date_from, 10))
+              AND ($date_to IS NULL OR left(toString(r.start_date), 10) <= left($date_to, 10))
+            RETURN m.name as medication, m.code as code, m.sensitivity_category as sensitivity_category,
+                   r.start_date as start_date, r.status as status, m.dosage as dosage
+            ORDER BY r.start_date DESC
+            """
+            params = {
+                "patient_id": str(patient_id),
+                "tenant_id": str(self.tenant_id),
+                "excluded_categories": excluded,
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+        else:
+            cypher = """
+            MATCH (p:Patient {patient_id: $patient_id, tenant_id: $tenant_id})-[r:TAKES_MEDICATION]->(m:Medication)
+            WHERE r.start_date IS NOT NULL
+            RETURN m.name as medication, m.code as code, r.start_date as start_date, 
+                   r.status as status, m.dosage as dosage
+            ORDER BY r.start_date DESC
+            """
+            params = {
+                "patient_id": str(patient_id),
+                "tenant_id": str(self.tenant_id),
+            }
+
         results = await self.neo4j.execute_cypher(cypher, params)
+        if consent_scope is not None:
+            results = [
+                r for r in results
+                if consent_scope.is_item_allowed(
+                    code=r.get("code"),
+                    text_blob=r.get("medication"),
+                    sensitivity_category=r.get("sensitivity_category"),
+                    recorded_at=r.get("start_date"),
+                )
+            ]
         return results
     
     async def find_related_patients(

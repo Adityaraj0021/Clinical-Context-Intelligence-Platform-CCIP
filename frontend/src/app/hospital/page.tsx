@@ -7,6 +7,7 @@ import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { DocumentUploadCard } from "@/components/DocumentUploadCard";
+import { PrescriptionReviewQueueCard } from "@/components/PrescriptionReviewQueueCard";
 import {
   Building2,
   UploadCloud,
@@ -16,6 +17,7 @@ import {
   ShieldCheck,
   AlertTriangle,
   Plus,
+  FileCheck2,
 } from "lucide-react";
 
 export default function HospitalPortalPage() {
@@ -53,6 +55,12 @@ export default function HospitalPortalPage() {
   // Live telemetry & recent bundles
   const [stats, setStats] = useState<any>(null);
   const [recentBundles, setRecentBundles] = useState<any[]>([]);
+
+  // PM-JAY / TPA Pre-Auth Evidence Assembler
+  const [preAuthIcd10, setPreAuthIcd10] = useState("I21");
+  const [preAuthResult, setPreAuthResult] = useState<any>(null);
+  const [checkingPreAuth, setCheckingPreAuth] = useState(false);
+  const [exportingPreAuth, setExportingPreAuth] = useState(false);
 
   const sampleBundle = `{
   "resourceType": "Bundle",
@@ -416,6 +424,106 @@ export default function HospitalPortalPage() {
               <p className="text-xs text-slate-500">Select a target patient above to upload clinical documents.</p>
             </Card>
           )}
+
+          {selectedPatient && (
+            <PrescriptionReviewQueueCard patientId={selectedPatient.id} onPromoted={loadTelemetry} />
+          )}
+
+          {/* PM-JAY / TPA Cashless Pre-Authorization Evidence Assembler */}
+          <Card
+            title="PM-JAY / TPA Cashless Pre-Authorization Evidence Assembler"
+            subtitle="Cross-facility diagnostic proof checklist & audit-stamped provenance manifest"
+          >
+            {!selectedPatient ? (
+              <p className="text-xs text-slate-500">Select a patient above to assemble a pre-authorization dossier.</p>
+            ) : (
+              <div className="space-y-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={preAuthIcd10}
+                    onChange={(e) => setPreAuthIcd10(e.target.value)}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="I21">I21 — Acute Coronary Syndrome / PTCA</option>
+                    <option value="H25">H25 — Cataract Phacoemulsification</option>
+                    <option value="N18">N18 — CKD / Maintenance Hemodialysis</option>
+                    <option value="S72">S72 — Orthopaedic Trauma Fixation</option>
+                  </select>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={checkingPreAuth}
+                    onClick={async () => {
+                      setCheckingPreAuth(true);
+                      try {
+                        const res = await fhirApi.checkPreAuth(selectedPatient.id, preAuthIcd10, org?.id);
+                        setPreAuthResult(res.data?.data || res.data);
+                      } finally {
+                        setCheckingPreAuth(false);
+                      }
+                    }}
+                  >
+                    <FileCheck2 className="h-3.5 w-3.5 mr-1" />
+                    {checkingPreAuth ? "Checking..." : "Check Pre-Auth Gaps"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={exportingPreAuth}
+                    onClick={async () => {
+                      setExportingPreAuth(true);
+                      try {
+                        const res = await fhirApi.exportPreAuth(selectedPatient.id, preAuthIcd10, org?.id);
+                        setPreAuthResult(res.data?.data || res.data);
+                      } finally {
+                        setExportingPreAuth(false);
+                      }
+                    }}
+                  >
+                    {exportingPreAuth ? "Exporting..." : "Export Audit-Stamped Dossier"}
+                  </Button>
+                </div>
+
+                {preAuthResult && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-slate-900">{preAuthResult.package_name}</div>
+                      <div className="flex items-center gap-2">
+                        <Badge variant={preAuthResult.ready_for_submission ? "emerald" : "amber"}>
+                          Readiness: {preAuthResult.readiness_score_pct}%
+                        </Badge>
+                        <Badge variant={preAuthResult.insurance_verification_status === "staff_verified" ? "blue" : "amber"}>
+                          Insurance: {preAuthResult.insurance_verification_status}
+                        </Badge>
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      {(preAuthResult.checklist || []).map((item: any) => (
+                        <div key={item.key} className="flex items-center justify-between bg-white p-2 rounded border border-slate-200">
+                          <span className="font-medium text-slate-800">{item.label}</span>
+                          <Badge
+                            variant={
+                              item.status === "hospital_verified"
+                                ? "emerald"
+                                : item.status === "patient_self_uploaded"
+                                ? "amber"
+                                : "rose"
+                            }
+                          >
+                            {item.status}
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                    {preAuthResult.provenance_manifest?.manifest_sha256 && (
+                      <div className="text-[11px] font-mono text-slate-600 bg-white p-2 rounded border border-slate-200 break-all">
+                        Manifest SHA-256: {preAuthResult.provenance_manifest.manifest_sha256}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
 
           {/* Multi-File Batch Ingestion */}
           <Card

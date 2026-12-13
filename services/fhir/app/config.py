@@ -44,8 +44,30 @@ class Settings(BaseSettings):
     # Service URLs
     PATIENT_SERVICE_URL: str = "http://patient-service:8002"
     ORG_SERVICE_URL: str = "http://org-service:8003"
+    CLINICAL_SERVICE_URL: str = "http://clinical-service:8005"
     KG_SERVICE_URL: str = "http://kg-service:8006"
     VECTOR_SERVICE_URL: str = "http://vector-service:8007"
+
+    # 3-Tier OCR & VLM Configuration
+    OCR_TIER1_MIN_CHARS_PER_PAGE: int = 30
+    OCR_TIER2_MIN_CONFIDENCE: float = 0.70
+    OCR_TABLE_ENGINE: str = "rapidocr"  # rapidocr | docling
+    PRESCRIPTION_VERIFIED_MIN_CONFIDENCE: float = 0.80
+    VLM_PROVIDER: str = "ollama"  # ollama | vllm | gemini | disabled
+    VLM_BASE_URL: str = "http://ollama:11434"
+    VLM_MODEL: str = "qwen2.5vl:7b"
+
+    # Terminology Services (BHTS + CLNtk v3.0)
+    ENABLE_BHTS: bool = True
+    BHTS_BASE_URL: str = "https://www.nrces.in/bhts/api/v1/ts/fhir"
+    BHTS_API_KEY: str = ""
+    ENABLE_CLNTK: bool = False
+    CLNTK_BASE_URL: str = "http://localhost:8090"
+    CLNTK_SEARCH_PATH: str = "/api/v1/search"
+    TERMINOLOGY_TIMEOUT_SECONDS: float = 5.0
+    TERMINOLOGY_CACHE_TTL_SECONDS: int = 86400
+    TERMINOLOGY_MAX_RETRIES: int = 2
+    TERMINOLOGY_VALIDATE_ON_INGEST: bool = False
 
     @property
     def database_url(self) -> str:

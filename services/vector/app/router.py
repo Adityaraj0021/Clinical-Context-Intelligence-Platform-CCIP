@@ -7,7 +7,7 @@ Endpoints for embedding generation, semantic search, and vector management.
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -24,6 +24,7 @@ from app.schemas import (
 )
 from shared.ccip_shared.auth import (
     authorize_patient_access,
+    extract_break_glass_reason,
     get_current_user,
     require_role,
     CurrentUser,
@@ -219,6 +220,7 @@ async def delete_patient_vectors(
 )
 async def semantic_search(
     request: SemanticSearchRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(
         require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT)
     ),
@@ -228,15 +230,19 @@ async def semantic_search(
     """
     Embed the query text and return the nearest clinical vectors.
 
-    Automatically scoped to the calling tenant. Optionally filter by
-    `entity_type` and/or `patient_id`.
-
-    **Score:** 0.0 (unrelated) → 1.0 (identical). Default threshold: 0.6.
+    Automatically scoped to the calling tenant and active consent stigma/date exclusions.
     """
-    if current_user.role == UserRole.PATIENT:
-        if not request.patient_id:
-            raise HTTPException(status_code=403, detail="patient_id is required for patient role")
-        await authorize_patient_access(db, current_user, request.patient_id)
+    consent_scope = None
+    if request.patient_id:
+        decision = await authorize_patient_access(
+            db,
+            current_user,
+            request.patient_id,
+            break_glass_reason=extract_break_glass_reason(http_request),
+        )
+        consent_scope = getattr(decision, "scope", None)
+    elif current_user.role == UserRole.PATIENT:
+        raise HTTPException(status_code=403, detail="patient_id is required for patient role")
     try:
         results = await svc.semantic_search(
             query=request.query,
@@ -244,6 +250,9 @@ async def semantic_search(
             score_threshold=request.score_threshold,
             entity_type=request.entity_type,
             patient_id=request.patient_id,
+            excluded_categories=consent_scope.excluded_categories if consent_scope else None,
+            date_from=consent_scope.date_from if consent_scope else None,
+            date_to=consent_scope.date_to if consent_scope else None,
         )
         return SearchResponse(
             results=[SearchResultItem(**r) for r in results],

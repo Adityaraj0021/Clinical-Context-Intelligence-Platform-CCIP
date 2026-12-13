@@ -16,13 +16,19 @@ _ABHA_RE = re.compile(r"\b\d{2}-\d{4}-\d{4}-\d{4}\b")
 _AADHAAR_RE = re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b")
 
 
+_LOCAL_PROVIDERS = {"mock", "local", "ollama", "vllm"}
+
+
 def is_external_llm_allowed(provider: str = "openai") -> bool:
     """Return True if outbound calls to `provider` are permitted by policy."""
+    prov = (provider or "").strip().lower()
     if os.getenv("ON_PREM_ONLY", "false").lower() == "true":
-        return provider.lower() in ("mock", "local", "ollama", "vllm")
-    allowed = os.getenv("LLM_ALLOWED_PROVIDERS", "openai,anthropic,mock,local")
+        return prov in _LOCAL_PROVIDERS
+    if prov in _LOCAL_PROVIDERS:
+        return True
+    allowed = os.getenv("LLM_ALLOWED_PROVIDERS", "openai,anthropic,gemini,google,mock,local,ollama,vllm")
     allow_set = {p.strip().lower() for p in allowed.split(",") if p.strip()}
-    return provider.lower() in allow_set
+    return prov in allow_set
 
 
 def redact_phi(text: str) -> str:

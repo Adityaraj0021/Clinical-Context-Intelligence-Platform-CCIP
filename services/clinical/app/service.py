@@ -19,10 +19,38 @@ from app.fuzzy_matcher import FuzzyMatcher, MatchResult
 from app.models import (
     Conflict, Duplicate, EntityLink, MissingDataAlert, ResolvedEntity
 )
+from app.open_loops import extract_orders_from_fhir_resources, match_result_to_loop
+from app.terminology import normalize_term as normalize_local_term
+from app.unit_normalizer import (
+    compute_ckd_epi_egfr,
+    deduplicate_same_sample_observations,
+    detect_velocity_alerts,
+    normalize_lab_value,
+)
 from ccip_shared.errors import NotFoundError, ValidationError
 from ccip_shared.logging import get_logger
+from ccip_shared.policy import ConsentScope, classify_sensitivity_category
+from ccip_shared.terminology import TerminologySettings, UnifiedTerminologyClient
 
 logger = get_logger(__name__)
+
+
+def _build_clinical_terminology_client() -> UnifiedTerminologyClient:
+    """Construct a UnifiedTerminologyClient from clinical service settings."""
+    return UnifiedTerminologyClient(
+        TerminologySettings(
+            ENABLE_BHTS=settings.ENABLE_BHTS,
+            BHTS_BASE_URL=settings.BHTS_BASE_URL,
+            BHTS_API_KEY=settings.BHTS_API_KEY,
+            ENABLE_CLNTK=settings.ENABLE_CLNTK,
+            CLNTK_BASE_URL=settings.CLNTK_BASE_URL,
+            CLNTK_SEARCH_PATH=settings.CLNTK_SEARCH_PATH,
+            TERMINOLOGY_TIMEOUT_SECONDS=settings.TERMINOLOGY_TIMEOUT_SECONDS,
+            TERMINOLOGY_CACHE_TTL_SECONDS=settings.TERMINOLOGY_CACHE_TTL_SECONDS,
+            TERMINOLOGY_MAX_RETRIES=settings.TERMINOLOGY_MAX_RETRIES,
+            REDIS_URL=settings.redis_url,
+        )
+    )
 
 
 class ClinicalService:
@@ -36,17 +64,28 @@ class ClinicalService:
     4. Missing Data: Flag gaps in clinical history
     """
     
-    def __init__(self, db: AsyncSession, tenant_id: UUID, user_id: UUID, user_role: str = "physician"):
+    def __init__(
+        self,
+        db: AsyncSession,
+        tenant_id: UUID,
+        user_id: UUID,
+        user_role: str = "physician",
+        terminology_client: UnifiedTerminologyClient | None = None,
+    ):
         self.db = db
         self.tenant_id = tenant_id
         self.user_id = user_id
         self.user_role = user_role
         self.fuzzy_matcher = FuzzyMatcher(threshold=settings.FUZZY_MATCH_THRESHOLD)
         self.http_client = httpx.AsyncClient(timeout=30.0, trust_env=False)
+        self._owns_terminology_client = terminology_client is None
+        self.terminology_client = terminology_client or _build_clinical_terminology_client()
     
     async def close(self):
-        """Close HTTP client."""
+        """Close HTTP and terminology clients."""
         await self.http_client.aclose()
+        if self._owns_terminology_client and self.terminology_client is not None:
+            await self.terminology_client.close()
     
     # =========================================================================
     # FHIR Data Retrieval
@@ -146,6 +185,9 @@ class ClinicalService:
                 entity_data = self._extract_entity_from_fhir(resource, entity_type)
                 if not entity_data:
                     continue
+
+                # Normalize via unified terminology service (CLNtk v3.0 / BHTS)
+                entity_data = await self._normalize_entity_terminology(entity_data)
                 
                 # Find or create resolved entity
                 resolved_entity = await self._find_or_create_resolved_entity(
@@ -285,32 +327,111 @@ class ClinicalService:
         }
     
     def _extract_observation_data(self, resource: Dict[str, Any]) -> Dict[str, Any]:
-        """Extract observation data from FHIR Observation resource."""
+        """Extract observation data from FHIR Observation resource with canonical unit normalization."""
         code = resource.get("code", {})
         coding = code.get("coding", [{}])[0] if code.get("coding") else {}
-        
+        display_name = code.get("text") or coding.get("display", "Unknown observation")
+
         value = resource.get("valueQuantity") or resource.get("valueString") or resource.get("valueCodeableConcept")
         value_str = ""
+        explicit_unit = None
         if isinstance(value, dict):
             if "value" in value:
-                value_str = f"{value.get('value')} {value.get('unit', '')}"
+                explicit_unit = value.get("unit")
+                value_str = f"{value.get('value')} {explicit_unit or ''}".strip()
             elif "text" in value:
-                value_str = value.get("text")
+                value_str = value.get("text") or ""
         elif isinstance(value, str):
             value_str = value
-        
+
+        norm_lab = normalize_lab_value(coding.get("code") or display_name, value_str, explicit_unit)
+        canonical_str = (
+            f"{norm_lab.canonical_value} {norm_lab.canonical_unit}".strip()
+            if norm_lab.canonical_value is not None
+            else value_str
+        )
+
         return {
-            "standard_code": coding.get("code"),
-            "standard_system": coding.get("system"),
-            "display_name": code.get("text") or coding.get("display", "Unknown observation"),
+            "standard_code": norm_lab.loinc_code or coding.get("code"),
+            "standard_system": "http://loinc.org" if norm_lab.loinc_code else coding.get("system"),
+            "display_name": norm_lab.canonical_name or display_name,
             "onset_date": self._parse_fhir_datetime(resource.get("effectiveDateTime")),
             "status": resource.get("status", "final"),
             "normalized_data": {
-                "value": value_str,
+                "value": canonical_str,
+                "canonical_value": norm_lab.canonical_value,
+                "canonical_unit": norm_lab.canonical_unit,
+                "original_value": norm_lab.original_value,
+                "original_unit": norm_lab.original_unit,
+                "unit_converted": norm_lab.converted,
                 "category": resource.get("category", [{}])[0].get("coding", [{}])[0].get("code"),
                 "interpretation": resource.get("interpretation", [{}])[0].get("coding", [{}])[0].get("code"),
             }
         }
+
+    async def _normalize_entity_terminology(self, entity_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Enrich extracted entity_data with canonical codes using UnifiedTerminologyClient:
+        - observation -> CLNtk v3.0 -> BHTS fallback (LOINC / CLCI)
+        - condition   -> BHTS (SNOMED CT / ICD-10)
+        - medication  -> BHTS (CDCI) + local Indian FDC/AYUSH ingredient metadata
+        - procedure   -> BHTS (SNOMED CT)
+
+        Never crashes or fabricates codes when providers are disabled or unreachable.
+        """
+        entity_type = entity_data.get("entity_type", "")
+        display_name = (entity_data.get("display_name") or "").strip()
+        existing_code = entity_data.get("standard_code")
+        existing_system = (entity_data.get("standard_system") or "").lower()
+        normalized_data = dict(entity_data.get("normalized_data") or {})
+
+        # Preserve local FDC / AYUSH ingredient awareness for medications
+        if entity_type == "medication" and display_name:
+            local_med = normalize_local_term(display_name, category="medication")
+            if local_med.is_fdc or local_med.is_ayush:
+                normalized_data["is_fdc"] = local_med.is_fdc
+                normalized_data["is_ayush"] = local_med.is_ayush
+                normalized_data["ingredients"] = [
+                    ing.canonical_name for ing in local_med.ingredients
+                ]
+            category = "cdci"
+        elif entity_type == "observation":
+            category = "clci" if "clci" in existing_system else "loinc"
+        elif entity_type == "condition":
+            category = "icd10" if "icd-10" in existing_system else "snomed"
+        else:
+            category = "snomed"
+
+        query_term = display_name or (str(existing_code) if existing_code else "")
+        if not query_term:
+            entity_data["normalized_data"] = normalized_data
+            return entity_data
+
+        res = await self.terminology_client.normalize_term(query_term, category=category)
+        normalized_data["terminology_status"] = res.status
+        if res.status == "ok" and res.best_match is not None:
+            if existing_code and existing_code != res.best_match.code:
+                normalized_data.setdefault("raw_code", existing_code)
+                if entity_data.get("standard_system"):
+                    normalized_data.setdefault("raw_system", entity_data.get("standard_system"))
+            entity_data["standard_code"] = res.best_match.code
+            entity_data["standard_system"] = res.best_match.system
+            normalized_data["canonical_terminology"] = {
+                "system": res.best_match.system,
+                "code": res.best_match.code,
+                "display": res.best_match.display,
+                "provider": res.provider,
+                "cached": res.cached,
+            }
+        elif res.status in ("unavailable", "blocked"):
+            logger.warning(
+                "clinical_terminology_normalization_fallback",
+                entity_type=entity_type,
+                status=res.status,
+            )
+
+        entity_data["normalized_data"] = normalized_data
+        return entity_data
     
     def _parse_fhir_datetime(self, dt_str: Optional[str]) -> Optional[datetime]:
         """Parse FHIR datetime string."""
@@ -394,6 +515,10 @@ class ClinicalService:
             return resolved_entity
         else:
             # Create new resolved entity
+            sens_cat = classify_sensitivity_category(
+                entity_data.get("standard_code"),
+                entity_data.get("display_name"),
+            )
             resolved_entity = ResolvedEntity(
                 tenant_id=self.tenant_id,
                 patient_id=patient_id,
@@ -405,6 +530,13 @@ class ClinicalService:
                 onset_date=entity_data.get("onset_date"),
                 status=entity_data.get("status", "active"),
                 severity=entity_data.get("severity"),
+                source_trust=fhir_resource.get("source_trust")
+                or (fhir_resource.get("resource_data") or {}).get("sourceTrust")
+                or "hospital_verified",
+                review_state=fhir_resource.get("review_state")
+                or (fhir_resource.get("resource_data") or {}).get("reviewState")
+                or "verified",
+                sensitivity_category=sens_cat,
                 confidence_score=settings.MIN_CONFIDENCE_SCORE,
                 source_count=1,
                 last_resolved_at=datetime.now(timezone.utc),
@@ -695,23 +827,280 @@ class ClinicalService:
         return conflicts
     
     # =========================================================================
-    # Missing Data Detection
+    # Missing Data & Open-Loop Closure Engine
     # =========================================================================
-    
+
     async def detect_missing_data_for_patient(self, patient_id: UUID) -> List[MissingDataAlert]:
         """
-        Detect missing or incomplete data for a patient.
-        
-        Returns list of missing data alerts.
+        Detect open diagnostic/referral follow-up loops from ServiceRequest/CarePlan/notes,
+        automatically close loops fulfilled by subsequent Observation/DiagnosticReport results,
+        and flag overdue high-risk orders for notification nudging.
         """
-        alerts = []
-        
-        # Example: Check for missing vital signs in the last 6 months
-        # This is a simplified example - real implementation would be more sophisticated
-        
-        # TODO: Implement more sophisticated missing data detection
-        
-        return alerts
+        all_resources = await self.get_fhir_resources_for_patient(patient_id)
+        extracted_orders = extract_orders_from_fhir_resources(all_resources)
+        result_resources = [
+            r for r in all_resources
+            if (r.get("resource_data") or {}).get("resourceType") in ("Observation", "DiagnosticReport")
+            or r.get("resource_type") in ("Observation", "DiagnosticReport")
+        ]
+
+        existing_stmt = select(MissingDataAlert).where(
+            and_(
+                MissingDataAlert.tenant_id == self.tenant_id,
+                MissingDataAlert.patient_id == patient_id,
+            )
+        )
+        existing_alerts = list((await self.db.execute(existing_stmt)).scalars().all())
+        open_by_code: dict[str, MissingDataAlert] = {
+            (a.normalized_code or a.expected_field or "").lower(): a
+            for a in existing_alerts
+            if a.status == "open"
+        }
+
+        now = datetime.now(timezone.utc)
+        touched_alerts: List[MissingDataAlert] = []
+
+        for order in extracted_orders:
+            key = (order.normalized_code or order.expected_field).lower()
+            alert = open_by_code.get(key)
+            if alert is None:
+                due_at = now + timedelta(days=order.due_days)
+                order_uuid = None
+                if order.order_resource_id:
+                    try:
+                        order_uuid = UUID(str(order.order_resource_id))
+                    except ValueError:
+                        order_uuid = None
+                alert = MissingDataAlert(
+                    tenant_id=self.tenant_id,
+                    patient_id=patient_id,
+                    data_type="advised_investigation",
+                    expected_field=order.expected_field,
+                    normalized_code=order.normalized_code,
+                    code_system=order.code_system,
+                    risk_tier=order.risk_tier,
+                    priority=order.priority,
+                    context=order.context,
+                    clinical_impact=f"{order.risk_tier.title()} follow-up investigation ordered",
+                    detected_reason=order.context,
+                    detection_method="open_loop_engine_v1",
+                    expected_date_range_start=now,
+                    expected_date_range_end=due_at,
+                    due_at=due_at,
+                    order_resource_id=order_uuid,
+                    status="open",
+                    metadata_={"risk_tier": order.risk_tier},
+                )
+                self.db.add(alert)
+                open_by_code[key] = alert
+                touched_alerts.append(alert)
+
+        # Evaluate automatic cross-center loop closure & overdue nudges across all open alerts
+        for alert in list(open_by_code.values()):
+            match = match_result_to_loop(
+                alert.normalized_code,
+                alert.expected_field,
+                result_resources,
+                after_dt=alert.detected_at or alert.created_at,
+            )
+            if match:
+                try:
+                    alert.found_resource_id = UUID(str(match["id"]))
+                except Exception:
+                    pass
+                alert.status = "found"
+                alert.resolved_at = now
+                alert.resolution_notes = (
+                    f"Auto-closed via incoming {match.get('resource_type', 'Observation')} "
+                    f"from {match.get('source_organization_name') or 'external/patient upload'}"
+                )
+                if alert not in touched_alerts:
+                    touched_alerts.append(alert)
+            elif alert.due_at and alert.due_at.replace(tzinfo=timezone.utc) <= now and alert.risk_tier in ("critical", "urgent"):
+                await self._send_overdue_nudge(patient_id, alert, now)
+
+        # Baseline clinical check: active Diabetes (E11) without recent HbA1c
+        has_diabetes = any(
+            (r.get("resource_data") or {}).get("resourceType") == "Condition"
+            and "diabet" in str((r.get("resource_data") or {}).get("code", {})).lower()
+            for r in all_resources
+        )
+        has_hba1c = any("hba1c" in str((r.get("resource_data") or {}).get("code", {})).lower() for r in result_resources)
+        if has_diabetes and not has_hba1c and "4548-4" not in open_by_code:
+            hba1c_alert = MissingDataAlert(
+                tenant_id=self.tenant_id,
+                patient_id=patient_id,
+                data_type="lab_result",
+                expected_field="Hemoglobin A1c",
+                normalized_code="4548-4",
+                code_system="LOINC",
+                risk_tier="urgent",
+                priority="high",
+                context="Documented Diabetes Mellitus without HbA1c record",
+                clinical_impact="Glycemic control monitoring gap",
+                detected_reason="Clinical pathway rule: Diabetes requires periodic HbA1c",
+                detection_method="clinical_pathway",
+                due_at=now + timedelta(days=14),
+                status="open",
+            )
+            self.db.add(hba1c_alert)
+            touched_alerts.append(hba1c_alert)
+
+        return touched_alerts
+
+    async def close_open_loops_for_result(
+        self,
+        patient_id: UUID,
+        result_resource: Dict[str, Any],
+    ) -> List[MissingDataAlert]:
+        """Close matching open diagnostic loops immediately when a new Observation/DiagnosticReport arrives."""
+        stmt = select(MissingDataAlert).where(
+            and_(
+                MissingDataAlert.tenant_id == self.tenant_id,
+                MissingDataAlert.patient_id == patient_id,
+                MissingDataAlert.status == "open",
+            )
+        )
+        open_alerts = list((await self.db.execute(stmt)).scalars().all())
+        closed: List[MissingDataAlert] = []
+        now = datetime.now(timezone.utc)
+        for alert in open_alerts:
+            match = match_result_to_loop(alert.normalized_code, alert.expected_field, [result_resource])
+            if match:
+                try:
+                    alert.found_resource_id = UUID(str(match["id"]))
+                except Exception:
+                    pass
+                alert.status = "found"
+                alert.resolved_at = now
+                alert.resolution_notes = (
+                    f"Auto-closed via incoming {match.get('resource_type', 'Observation')} "
+                    f"({match.get('source_organization_name') or 'cross-center upload'})"
+                )
+                closed.append(alert)
+        if closed:
+            await self.db.commit()
+        return closed
+
+    async def _send_overdue_nudge(
+        self,
+        patient_id: UUID,
+        alert: MissingDataAlert,
+        now: datetime,
+    ) -> None:
+        if alert.last_nudged_at and (now - alert.last_nudged_at.replace(tzinfo=timezone.utc)).total_seconds() < 86400:
+            return
+        headers = {
+            "X-User-Id": str(self.user_id),
+            "X-Tenant-Id": str(self.tenant_id),
+            "X-User-Role": self.user_role,
+        }
+        try:
+            await self.http_client.post(
+                f"{settings.NOTIFICATION_SERVICE_URL}/api/v1/notifications/send",
+                headers=headers,
+                json={
+                    "recipient_id": str(patient_id),
+                    "channel": "email",
+                    "recipient_address": f"patient-{patient_id}@ccip.local",
+                    "priority": "high",
+                    "template_code": "OVERDUE_CRITICAL_FOLLOWUP",
+                    "template_data": {
+                        "patient_name": str(patient_id)[:8],
+                        "investigation_name": alert.expected_field or "Follow-up",
+                        "code": alert.normalized_code or "N/A",
+                        "risk_tier": alert.risk_tier or "urgent",
+                        "due_at": alert.due_at.isoformat() if alert.due_at else "Overdue",
+                        "reason": alert.detected_reason or alert.context or "Ordered investigation pending",
+                    },
+                },
+            )
+            alert.nudge_count = (alert.nudge_count or 0) + 1
+            alert.last_nudged_at = now
+        except Exception as exc:
+            logger.debug("Overdue follow-up notification skipped: %s", exc)
+
+    # =========================================================================
+    # Lab Intelligence: Unit Normalization, Same-Sample Dedup, eGFR & Velocity
+    # =========================================================================
+
+    async def get_lab_intelligence(self, patient_id: UUID) -> Dict[str, Any]:
+        """Compute canonical lab series, sourceTrust-deduplicated points, CKD-EPI eGFR, and velocity alerts."""
+        from dataclasses import asdict
+
+        obs_resources = await self.get_fhir_resources_for_patient(patient_id, "Observation")
+        normalized_points: List[Dict[str, Any]] = []
+        for r in obs_resources:
+            rdata = r.get("resource_data") or {}
+            code_obj = rdata.get("code") or {}
+            coding = (code_obj.get("coding") or [{}])[0]
+            test_name = code_obj.get("text") or coding.get("display") or "Observation"
+            val_raw = (rdata.get("valueQuantity") or {}).get("value") or rdata.get("valueString") or ""
+            unit_raw = (rdata.get("valueQuantity") or {}).get("unit") or ""
+            norm_lab = normalize_lab_value(coding.get("code") or test_name, val_raw, unit_raw)
+            trust = rdata.get("sourceTrust") or (r.get("metadata_") or {}).get("source_trust") or "hospital_verified"
+            eff_date = rdata.get("effectiveDateTime") or (rdata.get("reportMeta") or {}).get("reportDate") or r.get("ingested_at")
+            normalized_points.append(
+                {
+                    "resource_id": str(r.get("id")),
+                    "test": norm_lab.canonical_name or test_name,
+                    "canonical_name": norm_lab.canonical_name or test_name,
+                    "loinc_code": norm_lab.loinc_code or coding.get("code") or "",
+                    "original_value": norm_lab.original_value,
+                    "original_unit": norm_lab.original_unit,
+                    "canonical_value": norm_lab.canonical_value,
+                    "canonical_unit": norm_lab.canonical_unit,
+                    "unit_converted": norm_lab.converted,
+                    "source_trust": trust,
+                    "facility": r.get("source_organization_name") or (rdata.get("reportMeta") or {}).get("facility") or "Lab",
+                    "date": str(eff_date or ""),
+                }
+            )
+
+        deduped = deduplicate_same_sample_observations(normalized_points)
+        velocity_alerts = [asdict(v) for v in detect_velocity_alerts(deduped)]
+
+        # Optional patient demographics for CKD-EPI eGFR
+        egfr_result = None
+        latest_creat = next((o for o in reversed(deduped) if o.get("loinc_code") == "2160-0" and o.get("canonical_value")), None)
+        if latest_creat:
+            age_years, sex = await self._fetch_patient_age_sex(patient_id)
+            if age_years and age_years > 0:
+                egfr_result = compute_ckd_epi_egfr(float(latest_creat["canonical_value"]), age_years, sex)
+
+        return {
+            "patient_id": str(patient_id),
+            "normalized_observations": deduped,
+            "derived_egfr": egfr_result,
+            "velocity_alerts": velocity_alerts,
+            "raw_count": len(normalized_points),
+            "deduplicated_count": len(deduped),
+        }
+
+    async def _fetch_patient_age_sex(self, patient_id: UUID) -> Tuple[Optional[float], Optional[str]]:
+        headers = {
+            "X-User-Id": str(self.user_id),
+            "X-Tenant-Id": str(self.tenant_id),
+            "X-User-Role": self.user_role,
+        }
+        try:
+            resp = await self.http_client.get(
+                f"{settings.PATIENT_SERVICE_URL}/api/v1/patients/{patient_id}",
+                headers=headers,
+            )
+            if resp.status_code == 200:
+                pdata = resp.json().get("data") or {}
+                dob_str = pdata.get("date_of_birth")
+                sex = pdata.get("gender")
+                if dob_str:
+                    dob = datetime.fromisoformat(str(dob_str).replace("Z", "+00:00"))
+                    if dob.tzinfo is None:
+                        dob = dob.replace(tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - dob).days / 365.25
+                    return age, sex
+        except Exception as exc:
+            logger.debug("Could not fetch patient demographics for eGFR: %s", exc)
+        return None, None
     
     # =========================================================================
     # Query Methods
@@ -722,30 +1111,46 @@ class ClinicalService:
         patient_id: UUID,
         entity_type: Optional[str] = None,
         limit: int = 50,
-        offset: int = 0
+        offset: int = 0,
+        consent_scope: Optional[ConsentScope] = None,
     ) -> Tuple[List[ResolvedEntity], int]:
-        """Get resolved entities for a patient."""
+        """Get resolved entities for a patient, enforcing stigma-safe consent scope."""
         query = select(ResolvedEntity).where(
             and_(
                 ResolvedEntity.tenant_id == self.tenant_id,
                 ResolvedEntity.patient_id == patient_id,
-                ResolvedEntity.status == "active"
+                ResolvedEntity.status == "active",
+                or_(ResolvedEntity.review_state.is_(None), ResolvedEntity.review_state != "unverified_draft"),
             )
         )
-        
+
         if entity_type:
             query = query.where(ResolvedEntity.entity_type == entity_type)
-        
-        # Get total count
-        count_query = select(func.count()).select_from(query.alias())
-        total = await self.db.scalar(count_query)
-        
-        # Get paginated results
-        query = query.limit(limit).offset(offset).order_by(ResolvedEntity.created_at.desc())
+        if consent_scope and consent_scope.excluded_categories:
+            query = query.where(
+                or_(
+                    ResolvedEntity.sensitivity_category.is_(None),
+                    ~ResolvedEntity.sensitivity_category.in_(consent_scope.excluded_categories),
+                )
+            )
+
+        query = query.order_by(ResolvedEntity.created_at.desc())
         result = await self.db.execute(query)
-        entities = result.scalars().all()
-        
-        return entities, total or 0
+        entities = list(result.scalars().all())
+
+        if consent_scope is not None:
+            entities = [
+                e for e in entities
+                if consent_scope.is_item_allowed(
+                    code=e.standard_code,
+                    text_blob=e.display_name,
+                    sensitivity_category=e.sensitivity_category,
+                    recorded_at=e.onset_date or e.created_at,
+                )
+            ]
+
+        total = len(entities)
+        return entities[offset : offset + limit], total
     
     async def get_duplicates(
         self,

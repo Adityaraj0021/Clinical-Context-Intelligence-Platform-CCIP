@@ -2,7 +2,8 @@
 
 import React, { useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth";
-import { abdmApi, fhirApi, graphragApi, patientApi } from "@/lib/api";
+import { abdmApi, clinicalApi, fhirApi, graphragApi, patientApi } from "@/lib/api";
+import { mapPatientFhirResources } from "@/lib/labUtils";
 import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -21,38 +22,6 @@ import {
   QrCode,
   FileText,
 } from "lucide-react";
-
-function computeLabStatus(latest: string, normal: string): string {
-  const numMatch = String(latest || "").match(/^\s*(\d+(?:\.\d+)?)/);
-  if (!numMatch || !normal) return "Verified";
-  const num = parseFloat(numMatch[1]);
-  const cleaned = normal.trim();
-  const band = cleaned.match(/^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$/);
-  if (band) {
-    const low = parseFloat(band[1]);
-    const high = parseFloat(band[2]);
-    if (num < low) return "Low";
-    if (num > high) return "High";
-    return "Normal";
-  }
-  const upper = cleaned.match(/^<=?\s*(\d+(?:\.\d+)?)$/);
-  if (upper) return num > parseFloat(upper[1]) ? "High" : "Normal";
-  const lower = cleaned.match(/^>=?\s*(\d+(?:\.\d+)?)$/);
-  if (lower) return num < parseFloat(lower[1]) ? "Low" : "Normal";
-  return "Verified";
-}
-
-function extractDocFallbackMeta(extractedText: string) {
-  if (!extractedText) return {};
-  const fac = extractedText.match(/(?:Collected\s*Via|Performed\s*at|Lab\s*Name|Hospital|Clinic)\s*[:\-]\s*([A-Za-z0-9\s\.,&\-\/]{3,60})/i);
-  const doc = extractedText.match(/(?:Referred\s*By|Consultant|Ordered\s*By)\s*[:\-]\s*(Dr\.?\s*[A-Za-z][A-Za-z\s\.]{2,50})/i);
-  const dt = extractedText.match(/(?:Report\s*Date|Collection\s*Date)\s*[:\-]\s*(\d{1,2}[/-](?:[A-Za-z]{3}|\d{1,2})[/-]\d{2,4})/i);
-  return {
-    facility: fac ? fac[1].split("\n")[0].trim() : undefined,
-    doctorName: doc && doc[1].trim().length > 4 ? doc[1].split("\n")[0].trim() : undefined,
-    reportDate: dt ? dt[1].trim() : undefined,
-  };
-}
 
 export default function PatientPortalPage() {
   const { user } = useAuth();
@@ -73,68 +42,7 @@ export default function PatientPortalPage() {
     try {
       const res = await fhirApi.listPatientResources(patientId);
       const resources = res.data?.data?.resources || [];
-
-      const bundleMetaMap = new Map<string, { filename: string; facility: string; reportDate: string; doctorName?: string }>();
-      const docs = resources
-        .filter((r: any) => r.resource_type === "DocumentReference")
-        .map((r: any) => {
-          const fallback = extractDocFallbackMeta(r.resource_data?.extractedText || "");
-          const facility = r.resource_data?.facility || r.source_organization_name || fallback.facility || "Patient Upload";
-          const doctor = r.resource_data?.doctorName || fallback.doctorName;
-          const filename = r.resource_data?.content?.[0]?.attachment?.title || "Clinical Document";
-          const reportDate =
-            r.resource_data?.reportDate ||
-            fallback.reportDate ||
-            (r.ingested_at ? new Date(r.ingested_at).toLocaleDateString() : "Today");
-
-          if (r.bundle_id) {
-            bundleMetaMap.set(r.bundle_id, { filename, facility, reportDate, doctorName: doctor });
-          }
-          return {
-            bundleId: r.bundle_id,
-            date: reportDate,
-            facility: doctor ? `${facility} • ${doctor}` : facility,
-            type: r.resource_data?.type?.text || "DiagnosticReport",
-            details: r.resource_data?.description ? `${filename} — ${r.resource_data.description}` : filename,
-            filename,
-            badge: "Lab",
-          };
-        });
-
-      const obs = resources
-        .filter((r: any) => r.resource_type === "Observation")
-        .map((r: any) => {
-          const latest = r.resource_data?.valueString || "Recorded";
-          const normal = r.resource_data?.referenceRange?.[0]?.text || "From uploaded report";
-          const storedStatus = r.resource_data?.interpretation?.[0]?.text;
-          const docMeta = r.bundle_id ? bundleMetaMap.get(r.bundle_id) : undefined;
-          return {
-            test: r.resource_data?.code?.text || "Observation",
-            latest,
-            normal,
-            status: storedStatus || computeLabStatus(latest, normal),
-            date: r.resource_data?.reportMeta?.reportDate || docMeta?.reportDate || (r.ingested_at ? new Date(r.ingested_at).toLocaleDateString() : "Today"),
-            bundleId: r.resource_data?.reportMeta?.bundleId || r.bundle_id,
-            filename: r.resource_data?.reportMeta?.filename || docMeta?.filename || "Uploaded Report",
-            facility: r.resource_data?.reportMeta?.facility || docMeta?.facility || r.source_organization_name || "Uploaded Lab",
-          };
-        });
-
-      // Enrich doc timeline summary if description wasn't stored on older uploads
-      const enrichedDocs = docs.map((d: any) => {
-        if (d.details !== d.filename) return d;
-        const relatedObs = obs.filter((o: any) => o.bundleId && o.bundleId === d.bundleId);
-        if (relatedObs.length === 0) return d;
-        const flagged = relatedObs.filter((o: any) => o.status === "High" || o.status === "Low");
-        const summary =
-          flagged.length > 0
-            ? `${relatedObs.length} lab parameters analyzed. Flagged out-of-range (${flagged.length}): ${flagged
-                .slice(0, 4)
-                .map((f: any) => `${f.test} (${f.latest} - ${f.status})`)
-                .join(", ")}.`
-            : `${relatedObs.length} lab parameters analyzed. All checked values within reference range.`;
-        return { ...d, details: `${d.filename} — ${summary}` };
-      });
+      const { docs: enrichedDocs, observations: obs } = mapPatientFhirResources(resources);
 
       setLiveLabs(obs);
       setLiveDocs(enrichedDocs);
@@ -147,8 +55,18 @@ export default function PatientPortalPage() {
           freq: r.resource_data?.dosageInstruction?.[0]?.timing?.code?.text || "Per regimen",
           purpose: r.resource_data?.reasonCode?.[0]?.text || "Clinical care",
           status: r.resource_data?.status || "Active",
+          reviewState: r.resource_data?.reviewState || "verified",
+          sourceTrust: r.resource_data?.sourceTrust || "hospital_verified",
         }));
       setLiveMeds(meds);
+      if (meds.length > 0) {
+        try {
+          const safetyRes = await clinicalApi.checkMedicationSafety(meds.map((m: any) => m.name), [], patientId);
+          setMedSafety(safetyRes.data?.data || null);
+        } catch {
+          setMedSafety(null);
+        }
+      }
     } catch {
       setLiveLabs([]);
       setLiveDocs([]);
@@ -156,20 +74,50 @@ export default function PatientPortalPage() {
     }
   };
 
-  const [liveMeds, setLiveMeds] = useState<Array<{ name: string; dose: string; freq: string; purpose: string; status: string }>>([]);
+  const [liveMeds, setLiveMeds] = useState<Array<{ name: string; dose: string; freq: string; purpose: string; status: string; reviewState?: string; sourceTrust?: string }>>([]);
+  const [medSafety, setMedSafety] = useState<{ alerts: any[]; decomposed_medications: Record<string, any[]> } | null>(null);
+  const [vernacularLang, setVernacularLang] = useState<"hi" | "mr" | "ta" | "bn" | "te" | "en">("hi");
+  const [vernacularResult, setVernacularResult] = useState<any>(null);
+  const [loadingVernacular, setLoadingVernacular] = useState(false);
+
   const [consents, setConsents] = useState<any[]>([]);
+  const [caregivers, setCaregivers] = useState<any[]>([]);
+  const [caregiverUserId, setCaregiverUserId] = useState("");
+  const [caregiverRel, setCaregiverRel] = useState("family_caregiver");
+  const [caregiverDays, setCaregiverDays] = useState(30);
+  const [stigmaExclusions, setStigmaExclusions] = useState<string[]>(["mental_health"]);
+  const [consentDateFrom, setConsentDateFrom] = useState("");
+  const [consentDateTo, setConsentDateTo] = useState("");
+  const [consentPurpose, setConsentPurpose] = useState("Routine Care Sharing");
 
   const loadConsents = async (patientId: string) => {
     try {
-      const [pRes, aRes] = await Promise.allSettled([
+      const [pRes, aRes, cRes] = await Promise.allSettled([
         patientApi.listConsents(),
         abdmApi.listConsents(patientId),
+        patientApi.listCaregiverDelegations(),
       ]);
       const pItems = pRes.status === "fulfilled" ? (pRes.value.data?.data || []) : [];
       const aItems = aRes.status === "fulfilled" ? (Array.isArray(aRes.value.data) ? aRes.value.data : (aRes.value.data as any)?.data || []) : [];
+      const cgItems = cRes.status === "fulfilled" ? (cRes.value.data?.data || []) : [];
       setConsents([...pItems, ...aItems]);
+      setCaregivers(cgItems);
     } catch {
       setConsents([]);
+      setCaregivers([]);
+    }
+  };
+
+  const handleLoadVernacular = async (lang: "hi" | "mr" | "ta" | "bn" | "te" | "en" = vernacularLang) => {
+    if (!profile?.id) return;
+    setLoadingVernacular(true);
+    try {
+      const res = await graphragApi.explainVernacular(profile.id, lang);
+      setVernacularResult(res.data);
+    } catch {
+      setVernacularResult(null);
+    } finally {
+      setLoadingVernacular(false);
     }
   };
 
@@ -458,30 +406,124 @@ export default function PatientPortalPage() {
       )}
 
       {activeTab === "meds" && (
-        <Card title="Active Prescriptions" subtitle="Cross-facility active medication regimen from your FHIR records">
-          {liveMeds.length === 0 ? (
-            <p className="text-xs text-slate-500 py-4">
-              No medication records found in your ingested FHIR resources yet.
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {liveMeds.map((m, idx) => (
-                <div key={idx} className="py-3 flex items-center justify-between">
-                  <div>
-                    <h4 className="text-sm font-semibold text-slate-900">{m.name}</h4>
-                    <div className="text-xs text-slate-500 mt-0.5">
-                      {m.dose} • {m.freq}
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <Badge variant="emerald">{m.status}</Badge>
-                    <div className="text-xs text-slate-400 mt-1">{m.purpose}</div>
-                  </div>
+        <div className="space-y-6">
+          <Card title="Active Prescriptions & FDC Ingredient Check" subtitle="Cross-facility medication regimen with hidden duplicate-ingredient alerts">
+            {medSafety && medSafety.alerts?.length > 0 && (
+              <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg space-y-1.5 text-xs">
+                <div className="font-semibold text-amber-900 flex items-center space-x-1.5">
+                  <AlertTriangle className="h-4 w-4 text-amber-600" />
+                  <span>Important Medicine Overlap / Interaction Notices</span>
                 </div>
-              ))}
-            </div>
-          )}
-        </Card>
+                {medSafety.alerts.map((a: any, i: number) => (
+                  <div key={i} className="text-amber-800 flex items-center gap-2">
+                    {a.shared_ingredient && <Badge variant="rose">Hidden Same Ingredient: {a.shared_ingredient}</Badge>}
+                    <span>{a.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {liveMeds.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4">
+                No medication records found in your ingested FHIR resources yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {liveMeds.map((m, idx) => {
+                  const decomposed = medSafety?.decomposed_medications?.[m.name] || [];
+                  const hasSharedOverlap = decomposed.some((ing: any) =>
+                    (medSafety?.alerts || []).some(
+                      (a: any) => a.shared_ingredient && a.shared_ingredient.toLowerCase() === ing.canonical_name?.toLowerCase()
+                    )
+                  );
+                  return (
+                    <div key={idx} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h4 className="text-sm font-semibold text-slate-900">{m.name}</h4>
+                          {hasSharedOverlap && <Badge variant="rose">Hidden Same Ingredient</Badge>}
+                          {m.reviewState === "unverified_draft" && <Badge variant="amber">Pending Clinician Review</Badge>}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5">
+                          {m.dose} • {m.freq}
+                        </div>
+                        {decomposed.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {decomposed.map((ing: any, i: number) => (
+                              <Badge key={i} variant={ing.is_ayush ? "purple" : "blue"}>
+                                {ing.canonical_name} {ing.strength || ""}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="text-right">
+                        <Badge variant="emerald">{m.status}</Badge>
+                        <div className="text-xs text-slate-400 mt-1">{m.sourceTrust}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+
+          <Card
+            title="Plain-Language Vernacular Schedule"
+            subtitle="Zero-hallucination daily schedule generated strictly from clinician-verified medications"
+            action={
+              <div className="flex items-center gap-2">
+                <select
+                  value={vernacularLang}
+                  onChange={(e) => {
+                    const lang = e.target.value as any;
+                    setVernacularLang(lang);
+                    handleLoadVernacular(lang);
+                  }}
+                  className="text-xs border border-slate-300 rounded-md px-2 py-1 bg-white"
+                >
+                  <option value="hi">हिन्दी (Hindi)</option>
+                  <option value="mr">मराठी (Marathi)</option>
+                  <option value="ta">தமிழ் (Tamil)</option>
+                  <option value="bn">বাংলা (Bengali)</option>
+                  <option value="te">తెలుగు (Telugu)</option>
+                  <option value="en">English</option>
+                </select>
+                <Button size="sm" onClick={() => handleLoadVernacular(vernacularLang)} disabled={loadingVernacular || !profile?.id}>
+                  {loadingVernacular ? "Generating..." : "Explain Schedule"}
+                </Button>
+              </div>
+            }
+          >
+            {vernacularResult ? (
+              <div className="space-y-3 text-xs">
+                {vernacularResult.withheld_notice && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded text-amber-900">
+                    {vernacularResult.withheld_notice}
+                  </div>
+                )}
+                {(vernacularResult.verified_schedules || []).length === 0 ? (
+                  <p className="text-slate-500">No verified medication schedules available yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {vernacularResult.verified_schedules.map((s: any, i: number) => (
+                      <div key={i} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                        <div className="flex justify-between font-semibold text-slate-900">
+                          <span>{s.medication} {s.dosage || ""}</span>
+                          <Badge variant="emerald">{s.schedule_text}</Badge>
+                        </div>
+                        <p className="text-[11px] text-slate-600">{s.warning_text}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">
+                Select your preferred Indian language and click &quot;Explain Schedule&quot; to view Morning/Afternoon/Night instructions.
+              </p>
+            )}
+          </Card>
+        </div>
       )}
 
       {activeTab === "labs" && (
@@ -528,40 +570,177 @@ export default function PatientPortalPage() {
             </div>
           </Card>
 
-          <Card title="M3 Consent Approvals" subtitle="Control which hospitals can view your health records">
-            {consents.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4">No active or pending consent artifacts found.</p>
-            ) : (
-              <div className="space-y-3">
-                {consents.map((c: any, idx: number) => (
-                  <div key={c.id || idx} className="p-3 border border-slate-200 rounded-lg">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <h5 className="text-xs font-bold text-slate-900">{c.hiu_name || c.requester_name || "Healthcare Organization"}</h5>
-                        <p className="text-xs text-slate-500">Purpose: {c.purpose || "Care Management"}</p>
+          <Card title="M3, Stigma-Safe & Caregiver Consents" subtitle="Control time-bounded sharing, excluded sensitive categories, and family caregiver access">
+            <div className="space-y-4">
+              {/* Stigma-safe consent builder */}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await patientApi.createConsent({
+                    consent_type: "data_share",
+                    purpose: consentPurpose,
+                    excluded_categories: stigmaExclusions,
+                    date_range_from: consentDateFrom ? new Date(consentDateFrom).toISOString() : undefined,
+                    date_range_to: consentDateTo ? new Date(consentDateTo).toISOString() : undefined,
+                  });
+                  if (profile?.id) loadConsents(profile.id);
+                }}
+                className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5 text-xs"
+              >
+                <div className="font-semibold text-slate-800">Create Stigma-Safe Time-Bounded Consent</div>
+                <input
+                  value={consentPurpose}
+                  onChange={(e) => setConsentPurpose(e.target.value)}
+                  placeholder="Purpose (e.g. Cardiology Consult)"
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                />
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { id: "mental_health", label: "Exclude Mental Health" },
+                    { id: "hiv_sti", label: "Exclude HIV/STI" },
+                    { id: "tuberculosis", label: "Exclude TB" },
+                    { id: "reproductive_obgyn", label: "Exclude OB/GYN" },
+                  ].map((cat) => (
+                    <label key={cat.id} className="inline-flex items-center space-x-1 text-[11px] text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={stigmaExclusions.includes(cat.id)}
+                        onChange={(e) =>
+                          setStigmaExclusions((prev) =>
+                            e.target.checked ? [...prev, cat.id] : prev.filter((x) => x !== cat.id)
+                          )
+                        }
+                      />
+                      <span>{cat.label}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input type="date" value={consentDateFrom} onChange={(e) => setConsentDateFrom(e.target.value)} className="px-2 py-1 border border-slate-300 rounded bg-white" />
+                  <input type="date" value={consentDateTo} onChange={(e) => setConsentDateTo(e.target.value)} className="px-2 py-1 border border-slate-300 rounded bg-white" />
+                </div>
+                <Button type="submit" size="sm">Create Scoped Consent</Button>
+              </form>
+
+              {/* Caregiver delegation */}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!caregiverUserId.trim()) return;
+                  await patientApi.createCaregiverDelegation({
+                    caregiver_user_id: caregiverUserId.trim(),
+                    relationship: caregiverRel,
+                    expires_in_days: caregiverDays,
+                    excluded_categories: stigmaExclusions,
+                  });
+                  setCaregiverUserId("");
+                  if (profile?.id) loadConsents(profile.id);
+                }}
+                className="p-3 bg-blue-50/50 border border-blue-200 rounded-lg space-y-2 text-xs"
+              >
+                <div className="font-semibold text-blue-900">Caregiver / Dependent Proxy Delegation</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    value={caregiverUserId}
+                    onChange={(e) => setCaregiverUserId(e.target.value)}
+                    placeholder="Caregiver User UUID"
+                    className="px-2 py-1 border border-slate-300 rounded bg-white"
+                  />
+                  <input
+                    value={caregiverRel}
+                    onChange={(e) => setCaregiverRel(e.target.value)}
+                    placeholder="Relationship"
+                    className="px-2 py-1 border border-slate-300 rounded bg-white"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={caregiverDays}
+                    onChange={(e) => setCaregiverDays(parseInt(e.target.value || "30", 10))}
+                    className="px-2 py-1 border border-slate-300 rounded bg-white"
+                  />
+                </div>
+                <Button type="submit" size="sm" variant="outline">Grant Expiring Caregiver Access</Button>
+                {caregivers.length > 0 && (
+                  <div className="space-y-1 pt-1">
+                    {caregivers.map((cg: any) => (
+                      <div key={cg.id} className="flex justify-between items-center bg-white p-2 rounded border border-blue-100 text-[11px]">
+                        <span>
+                          {cg.caregiver_permissions?.relationship || "Caregiver"} ({String(cg.granted_to_user_id || "").slice(0, 8)}) — {cg.status}
+                        </span>
+                        {cg.status === "granted" && (
+                          <button
+                            type="button"
+                            className="text-rose-600 hover:underline"
+                            onClick={async () => {
+                              await patientApi.revokeCaregiverDelegation(cg.id);
+                              if (profile?.id) loadConsents(profile.id);
+                            }}
+                          >
+                            Revoke
+                          </button>
+                        )}
                       </div>
-                      <Badge variant={String(c.status).toLowerCase() === "granted" ? "emerald" : "amber"}>
-                        {c.status}
-                      </Badge>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-2 flex justify-between">
-                      <span>Valid until: {c.expires_at || c.date_to || "N/A"}</span>
-                      {c.id && String(c.status).toLowerCase() === "granted" && (
-                        <button
-                          className="text-rose-600 hover:underline"
-                          onClick={async () => {
-                            await patientApi.updateConsent(c.id, "revoked");
-                            if (profile?.id) loadConsents(profile.id);
-                          }}
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
+                )}
+              </form>
+
+              {consents.length === 0 ? (
+                <p className="text-xs text-slate-500 py-2">No active or pending consent artifacts found.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {consents.map((c: any, idx: number) => (
+                    <div key={c.id || idx} className="p-3 border border-slate-200 rounded-lg">
+                      <div className="flex justify-between items-start">
+                        <div>
+                          <h5 className="text-xs font-bold text-slate-900">{c.hiu_name || c.requester_name || "Healthcare Organization"}</h5>
+                          <p className="text-xs text-slate-500">Purpose: {c.purpose || "Care Management"}</p>
+                          {c.excluded_categories?.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {c.excluded_categories.map((ex: string) => (
+                                <Badge key={ex} variant="amber">Excluded: {ex}</Badge>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <Badge variant={String(c.status).toLowerCase() === "granted" ? "emerald" : "amber"}>
+                          {c.status}
+                        </Badge>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-2 flex justify-between">
+                        <span>Valid until: {c.expires_at || c.expiry_at || c.date_to || "N/A"}</span>
+                        <div className="space-x-2">
+                          {c.id && String(c.status).toLowerCase() === "requested" && (
+                            <button
+                              className="text-emerald-700 hover:underline"
+                              onClick={async () => {
+                                await patientApi.updateConsent(c.id, "granted");
+                                if (profile?.id) loadConsents(profile.id);
+                              }}
+                            >
+                              Grant
+                            </button>
+                          )}
+                          {c.id && String(c.status).toLowerCase() === "granted" && (
+                            <button
+                              className="text-rose-600 hover:underline"
+                              onClick={async () => {
+                                await patientApi.updateConsent(c.id, "revoked");
+                                if (profile?.id) loadConsents(profile.id);
+                              }}
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </Card>
         </div>
       )}

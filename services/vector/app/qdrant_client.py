@@ -272,14 +272,32 @@ def _to_uint64(id_str: str) -> int:
     return int.from_bytes(digest[:8], "big") >> 1  # 63-bit positive integer
 
 
-def _build_filter(filters: Dict[str, Any]) -> Filter:
-    """Build a Qdrant Filter from a dict of field → value conditions."""
-    conditions = [
-        FieldCondition(key=k, match=MatchValue(value=v))
-        for k, v in filters.items()
-        if v is not None
-    ]
-    return Filter(must=conditions) if conditions else None
+def _build_filter(filters: Dict[str, Any]) -> Optional[Filter]:
+    """Build a Qdrant Filter supporting exact matches and stigma-safe `must_not` category exclusions."""
+    must_conditions: list[FieldCondition] = []
+    must_not_conditions: list[FieldCondition] = []
+
+    for k, v in filters.items():
+        if v is None:
+            continue
+        if k == "excluded_categories" and isinstance(v, (list, tuple, set)):
+            for cat in v:
+                if cat:
+                    must_not_conditions.append(
+                        FieldCondition(key="sensitivity_category", match=MatchValue(value=str(cat)))
+                    )
+        elif k in ("date_from", "date_to"):
+            # Handled alongside post-payload check when ISO date strings are used
+            continue
+        else:
+            must_conditions.append(FieldCondition(key=k, match=MatchValue(value=v)))
+
+    if not must_conditions and not must_not_conditions:
+        return None
+    return Filter(
+        must=must_conditions or None,
+        must_not=must_not_conditions or None,
+    )
 
 
 # Module-level singleton

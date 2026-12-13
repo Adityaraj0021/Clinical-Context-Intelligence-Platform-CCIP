@@ -34,7 +34,7 @@ Patient Mobile / Aadhaar          ABDM Gateway (NHA)               Other Hospita
    - Creation of 14-digit ABHA Numbers (`91-XXXX-XXXX-XXXX`) and ABHA Addresses (`user@abdm`)
    - Linking verified ABHA identifiers to internal patient profiles
 2. **M3 Consent Manager Integration:**
-   - Create formal Consent Requests with granularity (purpose, HI types, time ranges, expiry dates)
+   - Create formal Consent Requests with granularity (purpose, HI types, time ranges, expiry dates, and stigma-safe `excluded_categories` added in Alembic `002`)
    - Handle Consent Grant / Denial / Revocation webhooks
 3. **Cryptographic Health Data Exchange (HIU & HIP):**
    - Implements ABDM ECDH over Curve25519 (X25519) + HKDF-SHA256

@@ -584,3 +584,44 @@ async def test_cross_tenant_isolation_get_profile_by_id(patient_client: AsyncCli
     async with AsyncClient(transport=transport, base_url="http://test") as other_tenant_client:
         response = await other_tenant_client.get(f"/api/v1/patients/{patient_id}")
         assert response.status_code in (403, 404)
+
+
+@pytest.mark.asyncio
+async def test_caregiver_delegation_and_stigma_consent_endpoints(patient_client: AsyncClient, created_profile):
+    """P3/P4: Test caregiver delegation create/list/delegated-to-me/revoke and stigma-safe excluded_categories."""
+    caregiver_uid = uuid.uuid4()
+    cg_res = await patient_client.post(
+        "/api/v1/patients/caregivers",
+        json={
+            "caregiver_user_id": str(caregiver_uid),
+            "relationship": "daughter",
+            "expires_in_days": 14,
+            "excluded_categories": ["mental_health", "hiv_sti"],
+        },
+    )
+    assert cg_res.status_code == 200
+    cg_data = cg_res.json()["data"]
+    assert cg_data["consent_type"] == "caregiver"
+    assert cg_data["status"] == "granted"
+    assert cg_data["excluded_categories"] == ["mental_health", "hiv_sti"]
+
+    list_res = await patient_client.get("/api/v1/patients/caregivers")
+    assert list_res.status_code == 200
+    assert len(list_res.json()["data"]) == 1
+
+    # Switch active caller to caregiver user and verify delegated-to-me & profile proxy read
+    app.dependency_overrides[get_current_user] = lambda: _make_user_context(
+        user_id=caregiver_uid,
+        tenant_id=_TEST_TENANT_ID,
+        role=UserRole.PATIENT,
+    )
+    dep_res = await patient_client.get("/api/v1/patients/caregivers/delegated-to-me")
+    assert dep_res.status_code == 200
+    assert len(dep_res.json()["data"]) == 1
+    assert dep_res.json()["data"][0]["patient_id"] == created_profile["id"]
+
+    # Switch back to patient owner and revoke caregiver delegation
+    app.dependency_overrides[get_current_user] = _override_patient_user
+    del_res = await patient_client.delete(f"/api/v1/patients/caregivers/{cg_data['id']}")
+    assert del_res.status_code == 200
+    assert del_res.json()["data"]["status"] == "revoked"

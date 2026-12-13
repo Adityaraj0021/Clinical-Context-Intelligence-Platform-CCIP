@@ -251,10 +251,23 @@ def require_role(*roles: UserRole):
     return _dependency
 
 
-async def authorize_patient_access(db: Any, user: UserContext, patient_id: UUID) -> None:
+def extract_break_glass_reason(request: Request) -> str | None:
+    """Extract optional emergency break-glass justification from request headers."""
+    reason = request.headers.get("X-Break-Glass-Reason", "").strip()
+    return reason or None
+
+
+async def authorize_patient_access(
+    db: Any,
+    user: UserContext,
+    patient_id: UUID,
+    *,
+    break_glass_reason: str | None = None,
+    purpose: str = "TREATMENT",
+):
     """
     Enforce patient-level ownership for PATIENT callers and active consent
-    for PHYSICIAN callers within the tenant.
+    (or emergency break-glass) for PHYSICIAN callers within the tenant.
     """
     from sqlalchemy import text
 
@@ -274,12 +287,13 @@ async def authorize_patient_access(db: Any, user: UserContext, patient_id: UUID)
                 break
             except Exception:
                 continue
-        if not row or str(row[0]) != str(patient_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Patients can only access their own clinical records",
-            )
-        return
+        if row and str(row[0]) == str(patient_id):
+            from .policy import AccessDecision
+            return AccessDecision(allowed=True, reason="Patient self-access", via="self")
+
+        # Check caregiver delegation consent for PATIENT callers acting as caregiver
+        from .policy import evaluate_patient_access
+        return await evaluate_patient_access(db, user, patient_id, purpose=purpose)
 
     if role_val == UserRole.PHYSICIAN.value:
         # In isolated SQLite unit tests of non-patient services, patient_schema.consents is absent.
@@ -298,11 +312,28 @@ async def authorize_patient_access(db: Any, user: UserContext, patient_id: UUID)
         if not is_sqlite_without_consents:
             from .policy import evaluate_patient_access
 
-            await evaluate_patient_access(db, user, patient_id, require_explicit_consent=True)
-        return
+            return await evaluate_patient_access(
+                db,
+                user,
+                patient_id,
+                purpose=purpose,
+                break_glass_reason=break_glass_reason,
+                require_explicit_consent=True,
+            )
+        from .policy import AccessDecision
+        if break_glass_reason and break_glass_reason.strip():
+            return AccessDecision(
+                allowed=True,
+                reason=f"Break-glass emergency access: {break_glass_reason.strip()[:200]}",
+                via="break_glass",
+                break_glass=True,
+            )
+        return AccessDecision(allowed=True, reason="Isolated unit-test context", via="staff_treatment")
 
     if role_val not in (UserRole.HOSPITAL_ADMIN.value, UserRole.ADMIN.value):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Role '{role_val}' is not authorized to access patient records",
         )
+    from .policy import AccessDecision
+    return AccessDecision(allowed=True, reason=f"Tenant-scoped {role_val} access", via="staff_treatment")

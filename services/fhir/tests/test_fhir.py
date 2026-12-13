@@ -479,3 +479,200 @@ class TestFHIRParser:
         }
         org_ref = FHIRParser.extract_organization_reference(resource_with_org)
         assert org_ref == "org-001"
+
+
+@pytest.mark.asyncio
+async def test_quarantined_prescription_review_queue_and_preauth_endpoints(physician_client: AsyncClient, monkeypatch):
+    """P3/P4: Test quarantined unverified_draft listing, clinician promotion, and PM-JAY pre-auth check."""
+    from unittest.mock import AsyncMock
+    from app.models import FHIRBundle, FHIRResource
+    from app.service import FHIRService
+
+    bundle_id = uuid.uuid4()
+    patient_id = uuid.uuid4()
+
+    async with _TestSessionLocal() as session:
+        session.add(
+            FHIRBundle(
+                id=bundle_id,
+                tenant_id=_TEST_TENANT_ID,
+                bundle_type="image",
+                minio_path="documents/test/rx.png",
+                status="completed",
+            )
+        )
+        session.add(
+            FHIRResource(
+                tenant_id=_TEST_TENANT_ID,
+                bundle_id=bundle_id,
+                resource_type="DocumentReference",
+                fhir_id=f"doc-{bundle_id}",
+                patient_id=patient_id,
+                source_trust="patient_self_uploaded",
+                review_state="unverified_draft",
+                extraction_tier="tier3_vlm",
+                extraction_confidence=0.62,
+                resource_data={
+                    "resourceType": "DocumentReference",
+                    "sourceTrust": "patient_self_uploaded",
+                    "reviewState": "unverified_draft",
+                    "extractedText": "Rx Telma-H 40mg 1-0-1",
+                },
+                metadata_={"filename": "rx_whatsapp.png", "ambiguous_tokens": ["Telma-H?"]},
+            )
+        )
+        session.add(
+            FHIRResource(
+                tenant_id=_TEST_TENANT_ID,
+                bundle_id=bundle_id,
+                resource_type="MedicationRequest",
+                fhir_id=f"med-{bundle_id}-0",
+                patient_id=patient_id,
+                source_trust="patient_self_uploaded",
+                review_state="unverified_draft",
+                extraction_tier="tier3_vlm",
+                extraction_confidence=0.62,
+                resource_data={
+                    "resourceType": "MedicationRequest",
+                    "medicationCodeableConcept": {"text": "Telma-H 40mg"},
+                    "dosageInstruction": [{"text": "1-0-1"}],
+                    "sourceTrust": "patient_self_uploaded",
+                    "reviewState": "unverified_draft",
+                },
+            )
+        )
+        session.add(
+            FHIRResource(
+                tenant_id=_TEST_TENANT_ID,
+                resource_type="Observation",
+                fhir_id="obs-trop-1",
+                patient_id=patient_id,
+                source_trust="hospital_verified",
+                review_state="verified",
+                resource_data={"code": {"text": "Cardiac Troponin I"}, "valueString": "1.8 ng/mL", "sourceTrust": "hospital_verified"},
+            )
+        )
+        await session.commit()
+
+    q_res = await physician_client.get("/api/v1/fhir/documents/review-queue")
+    assert q_res.status_code == 200
+    assert q_res.json()["data"]["total"] == 1
+
+    monkeypatch.setattr(FHIRService, "_trigger_downstream_sync", AsyncMock(return_value=True))
+    rev_res = await physician_client.post(
+        f"/api/v1/fhir/documents/{bundle_id}/review",
+        json={"approve": True, "medications": [{"medication": "Telma-H 40mg", "dosage_text": "1-0-0 after breakfast"}]},
+    )
+    assert rev_res.status_code == 200
+    assert rev_res.json()["data"]["review_state"] == "verified"
+
+    q_after = await physician_client.get("/api/v1/fhir/documents/review-queue")
+    assert q_after.json()["data"]["total"] == 0
+
+    preauth_res = await physician_client.post(
+        "/api/v1/fhir/preauth/check",
+        json={"patient_id": str(patient_id), "icd10_code": "I21"},
+    )
+    assert preauth_res.status_code == 200
+    pdata = preauth_res.json()["data"]
+    assert pdata["readiness_score_pct"] == 25
+    assert pdata["provenance_manifest"]["manifest_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_fhir_ingest_validate_code_nonblocking_and_preserves_source_trust():
+    """Optional $validate-code records validation status, preserves sourceTrust, and never blocks offline ingestion."""
+    import httpx
+    from sqlalchemy import select
+    from shared.ccip_shared.terminology import (
+        BHTSClient,
+        TerminologySettings,
+        UnifiedTerminologyClient,
+    )
+    from app.models import FHIRResource
+    from app.service import FHIRService
+
+    def bhts_handler(request: httpx.Request) -> httpx.Response:
+        code = request.url.params.get("code", "")
+        if code == "TIMEOUT_ME":
+            raise httpx.ReadTimeout("BHTS offline", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "resourceType": "Parameters",
+                "parameter": [
+                    {"name": "result", "valueBoolean": True},
+                    {"name": "display", "valueString": "Essential hypertension"},
+                ],
+            },
+        )
+
+    term_client = UnifiedTerminologyClient(
+        settings=TerminologySettings(
+            ENABLE_BHTS=True,
+            ENABLE_CLNTK=False,
+            TERMINOLOGY_MAX_RETRIES=0,
+            TERMINOLOGY_RETRY_BASE_SECONDS=0.0,
+            TERMINOLOGY_VALIDATE_ON_INGEST=True,
+        ),
+        bhts_client=BHTSClient(
+            base_url="https://bhts.mock/fhir",
+            max_retries=0,
+            retry_base_seconds=0.0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(bhts_handler)),
+        ),
+    )
+
+    patient_id = uuid.uuid4()
+    bundle_id = uuid.uuid4()
+    async with _TestSessionLocal() as session:
+        svc = FHIRService(session, terminology_client=term_client)
+        try:
+            await svc._store_resource(
+                tenant_id=_TEST_TENANT_ID,
+                bundle_id=bundle_id,
+                resource_data={
+                    "resourceType": "Condition",
+                    "id": "cond-valid-1",
+                    "subject": {"reference": f"Patient/{patient_id}"},
+                    "sourceTrust": "hospital_verified",
+                    "code": {
+                        "coding": [
+                            {"system": "http://hl7.org/fhir/sid/icd-10", "code": "I10", "display": "Hypertension"}
+                        ]
+                    },
+                },
+            )
+            await svc._store_resource(
+                tenant_id=_TEST_TENANT_ID,
+                bundle_id=bundle_id,
+                resource_data={
+                    "resourceType": "Condition",
+                    "id": "cond-offline-1",
+                    "subject": {"reference": f"Patient/{patient_id}"},
+                    "sourceTrust": "patient_self_uploaded",
+                    "code": {
+                        "coding": [
+                            {"system": "http://snomed.info/sct", "code": "TIMEOUT_ME", "display": "Offline case"}
+                        ]
+                    },
+                },
+            )
+            await session.commit()
+
+            res_ok = (
+                await session.execute(select(FHIRResource).where(FHIRResource.fhir_id == "cond-valid-1"))
+            ).scalar_one()
+            assert res_ok.resource_data["sourceTrust"] == "hospital_verified"
+            assert res_ok.metadata_["sourceTrust"] == "hospital_verified"
+            assert res_ok.metadata_["terminology_validation"]["status"] == "ok"
+            assert res_ok.metadata_["terminology_validation"]["valid"] is True
+
+            res_off = (
+                await session.execute(select(FHIRResource).where(FHIRResource.fhir_id == "cond-offline-1"))
+            ).scalar_one()
+            assert res_off.resource_data["sourceTrust"] == "patient_self_uploaded"
+            assert res_off.metadata_["sourceTrust"] == "patient_self_uploaded"
+            assert res_off.metadata_["terminology_validation"]["status"] == "unavailable"
+        finally:
+            await svc.close()

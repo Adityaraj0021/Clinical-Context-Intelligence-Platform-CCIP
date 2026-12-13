@@ -7,7 +7,7 @@ Endpoints for graph operations, patient syncing, and Cypher queries.
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -28,6 +28,7 @@ from app.schemas import (
 )
 from shared.ccip_shared.auth import (
     authorize_patient_access,
+    extract_break_glass_reason,
     get_current_user,
     require_role,
     CurrentUser,
@@ -142,6 +143,7 @@ async def sync_patient_graph(
 )
 async def get_patient_graph(
     patient_id: UUID,
+    request: Request,
     max_depth: int = Query(default=2, ge=1, le=5, description="Maximum traversal depth"),
     entity_types: Optional[str] = Query(
         default=None,
@@ -159,7 +161,12 @@ async def get_patient_graph(
     Traverses up to `max_depth` hops from the Patient node. The response
     can be fed directly into a force-directed graph visualization.
     """
-    await authorize_patient_access(db, current_user, patient_id)
+    decision = await authorize_patient_access(
+        db,
+        current_user,
+        patient_id,
+        break_glass_reason=extract_break_glass_reason(request),
+    )
     types_filter = entity_types.split(",") if entity_types else None
 
     try:
@@ -167,6 +174,7 @@ async def get_patient_graph(
             patient_id=patient_id,
             max_depth=max_depth,
             entity_types=types_filter,
+            consent_scope=getattr(decision, "scope", None),
         )
         return PatientGraphResponse(
             patient_id=patient_id,
@@ -190,6 +198,7 @@ async def get_patient_graph(
 )
 async def get_condition_timeline(
     patient_id: UUID,
+    request: Request,
     current_user: CurrentUser = Depends(
         require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT)
     ),
@@ -199,9 +208,17 @@ async def get_condition_timeline(
     """
     Return conditions ordered by onset date (most recent first).
     """
-    await authorize_patient_access(db, current_user, patient_id)
+    decision = await authorize_patient_access(
+        db,
+        current_user,
+        patient_id,
+        break_glass_reason=extract_break_glass_reason(request),
+    )
     try:
-        results = await service.get_condition_timeline(patient_id)
+        results = await service.get_condition_timeline(
+            patient_id,
+            consent_scope=getattr(decision, "scope", None),
+        )
         return [ConditionTimelineItem(**r) for r in results]
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -214,6 +231,7 @@ async def get_condition_timeline(
 )
 async def get_medication_history(
     patient_id: UUID,
+    request: Request,
     current_user: CurrentUser = Depends(
         require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT)
     ),
@@ -223,9 +241,17 @@ async def get_medication_history(
     """
     Return medications ordered by start date (most recent first).
     """
-    await authorize_patient_access(db, current_user, patient_id)
+    decision = await authorize_patient_access(
+        db,
+        current_user,
+        patient_id,
+        break_glass_reason=extract_break_glass_reason(request),
+    )
     try:
-        results = await service.get_medication_history(patient_id)
+        results = await service.get_medication_history(
+            patient_id,
+            consent_scope=getattr(decision, "scope", None),
+        )
         return [MedicationHistoryItem(**r) for r in results]
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

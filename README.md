@@ -1,8 +1,10 @@
 # Clinical Context Intelligence Platform (CCIP)
 
-**ABDM-Compliant Clinical GraphRAG Synthesizer**
+**ABDM-Aligned Clinical GraphRAG Synthesizer (Development Prototype)**
 
-A production-oriented healthcare platform that combines temporal knowledge graphs, vector embeddings, and GraphRAG to provide evidence-backed clinical summaries, cross-hospital entity resolution, and AI-powered medical history retrieval.
+A healthcare intelligence prototype that combines temporal knowledge graphs, vector embeddings, and GraphRAG to provide evidence-backed clinical summaries, cross-hospital entity resolution, India-specific medication/lab safety, and AI-powered medical history retrieval.
+
+> **Disclaimer:** CCIP is an ABDM sandbox/development prototype and is **not ABDM-certified or production-ready**.
 
 ---
 
@@ -25,25 +27,27 @@ The Clinical Context Intelligence Platform is a microservices-based healthcare s
 
 ### For Patients
 - **Complete Medical History Timeline**: Visualize encounters, diagnoses, medications, and lab results over time
-- **Lab Trends and Analytics**: Track biomarkers and vital signs with interactive charts
-- **Document Upload & Parsing**: Upload clinical documents (PDF, images, HL7, XML, FHIR JSON, CSV, DOCX, TXT, DICOM) with automatic identity verification and observation extraction
-- **Insurance Coverage Profile**: Store insurance company, plan name, policy number, status, and validity dates (`verification_status` resets to `self_reported` on edits until staff-verified)
-- **3-Tier Identity Verification & Locking**: Clearly distinguishes `self_reported` from `staff_verified` / `abdm_verified`; verified core identity fields (`first_name`, `last_name`, `date_of_birth`, `gender`) are locked against self-editing
-- **Consent Management**: Grant, view, and revoke data access permissions
+- **Lab Trends, Unit Normalization & Analytics**: Auto-converts mixed lab units (`mmol/L`, `umol/L`, `g/L` → canonical `mg/dL`, `g/dL`), prefers `hospital_verified` over `patient_self_uploaded` same-sample points, and computes 2021 CKD-EPI eGFR
+- **Document Upload & 3-Tier OCR/VLM Parsing**: Upload clinical documents (PDF, images, HL7, XML, FHIR JSON, CSV, DOCX, TXT, DICOM) with 3-tier extraction (`pymupdf`/`pypdf` → `rapidocr-onnxruntime` + `pypdfium2` → VLM behind `ccip_shared.llm_policy`) and automatic quarantine (`unverified_draft`) for low-confidence/handwritten prescriptions
+- **Active Medications & FDC Overlap Badges**: View decomposed Fixed-Dose Combination (FDC) ingredients with `"Hidden Same Ingredient"` overlap alerts
+- **Zero-Hallucination Vernacular Explainer**: Generate daily Morning/Afternoon/Night medication schedules in English, Hindi, Marathi, Tamil, Bengali, and Telugu strictly from clinician-verified records (withholding unverified drafts)
+- **Caregiver Delegation & Stigma-Safe Consents**: Grant expiring family caregiver proxy access, exclude sensitive categories (`mental_health`, `hiv_sti`, `tuberculosis`, `reproductive_obgyn`), and bound consents by date range
+- **Insurance Coverage & 3-Tier Identity Locking**: Verified core identity fields (`first_name`, `last_name`, `date_of_birth`, `gender`) stay locked; insurance edits reset `verification_status` to `self_reported`
 - **ABHA Integration**: Link your Ayushman Bharat Health Account
 
 ### For Physicians
-- **Unique Patient Lookup**: Search patients by Patient UUID, ABHA Number, ABHA Address, or Phone
-- **Verification & Trust Signals**: See `identity_status`, insurance `verification_status`, and document `sourceTrust` (`hospital_verified` vs `patient_self_uploaded`) with a clinician verification queue
-- **Clinical Summaries**: AI-generated, evidence-backed patient summaries via GraphRAG
-- **Graph Exploration**: Interactive Neo4j knowledge graph of patient medical history
-- **Specialty-Specific Context**: Cardiology, oncology, neurology, and general views
-- **Multi-hop Reasoning & Conflict Detection**: Answer complex clinical questions and surface conflicting or redundant records
+- **Unique Patient Lookup & Clinical Entity Sync**: Search patients by UUID/ABHA/Phone, trigger backend entity resolution (`clinicalApi.resolveEntities`), and persist conflict/duplicate resolutions
+- **Indian FDC & AYUSH–Allopathy Pre-Prescription Safety**: Live debounced medication safety checks detecting hidden duplicate ingredients across FDCs, herb–drug interactions, and drug–allergy contraindications
+- **30-Second OPD Brief & 5-Second Break-Glass ER Card**: Zero-scroll 4-block OPD synthesis (`opd_30sec`) plus audited emergency Break-Glass access (`er_5sec`) with automatic patient/emergency-contact alerts
+- **Side-by-Side Handwritten Prescription Verification Queue**: Inspect MinIO-stored prescription images alongside extracted medications before promoting `unverified_draft` items to the Knowledge Graph
+- **Overdue Critical Follow-Ups & Organ-Trend Velocity Alerts**: Track open diagnostic loops (`ADVISED_INVESTIGATION` → `FULFILLED_BY`) and acute Creatinine/Hemoglobin velocity alerts
+- **Graph Exploration & Specialty Context**: Interactive Neo4j knowledge graph and traceable citations across specialties
 
 ### For Hospitals
 - **Facility & Department Onboarding**: Register healthcare facilities (ABDM HFR / HIP / HIU) and manage clinical departments
 - **Patient Identity & Insurance Verification**: Verify patient identity (locking core demographics) and verify self-reported insurance coverage at admission
-- **Multi-Format & Bulk FHIR Ingestion**: Batch-upload clinical documents or ingest FHIR R4 bundles directly into MinIO + PostgreSQL + Neo4j + Qdrant
+- **Multi-Format, Batch & Bulk FHIR Ingestion + Review Queue**: Batch-upload clinical documents, review quarantined prescriptions side-by-side, or ingest FHIR R4 bundles into MinIO + PostgreSQL + Neo4j + Qdrant
+- **PM-JAY / TPA Cashless Pre-Authorization Evidence Assembler**: Check ICD-10 package evidence gaps (`hospital_verified` vs `patient_self_uploaded` vs `missing`) and export audit-stamped provenance manifests (SHA-256)
 - **Live Ingestion Telemetry**: Monitor bundle counts, extracted resources, and recent ingestion status
 
 ### For Administrators
@@ -152,21 +156,24 @@ docker exec ccip-patient alembic upgrade head
 
 ## 🧪 Testing
 
-### Run Unit Tests
+### Run Unit & Cross-Cutting Tests
 
 ```bash
-# Auth service
-docker exec ccip-auth pytest tests/ -v
+# Cross-cutting security, policy, LLM redaction & P0-P4 feature tests
+python -m pytest testing/ -v
 
-# Patient service
-docker exec ccip-patient pytest tests/ -v
-```
+# Per-service unit/integration suites (run per service to isolate app/ namespaces)
+python -m pytest services/clinical/tests -v
+python -m pytest services/fhir/tests -v
+python -m pytest services/graphrag/tests -v
+python -m pytest services/patient/tests -v
+python -m pytest services/kg/tests -v
+python -m pytest services/vector/tests -v
+python -m pytest services/abdm/tests -v
+python -m pytest services/notification/tests -v
 
-### Run Integration Tests
-
-```bash
-# (To be implemented)
-pytest integration_tests/ -v
+# Frontend lint & Next.js production build
+cd frontend && npm run lint && npm run build
 ```
 
 ---
@@ -183,20 +190,19 @@ pytest integration_tests/ -v
 ## 🔐 Security
 
 ### Implemented
-- ✅ JWT-based authentication with refresh tokens
+- ✅ JWT-based authentication with refresh tokens & gateway header-spoofing protection
 - ✅ Password hashing (bcrypt)
-- ✅ RBAC with roles: `patient`, `physician`, `hospital_admin`, `system_admin`
-- ✅ 3-tier verification & field locking (`self_reported` vs `staff_verified` / `abdm_verified`, plus `sourceTrust` on `DocumentReference`)
-- ✅ Request correlation IDs for tracing
-- ✅ Rate limiting at gateway
+- ✅ RBAC with roles: `patient`, `physician`, `hospital_admin`, `admin`
+- ✅ 3-tier verification & field locking (`self_reported` vs `staff_verified` / `abdm_verified`, plus `sourceTrust` and `unverified_draft` quarantine)
+- ✅ Consent & Policy Decision Point (`ccip_shared.policy`) with caregiver proxy delegation, break-glass emergency access + notifications, and stigma-safe pre-retrieval filtering across PostgreSQL, Neo4j, and Qdrant
+- ✅ Outbound LLM PHI redaction & on-prem VLM/LLM policy gating (`ccip_shared.llm_policy`)
+- ✅ Immutable audit logging (`audit_schema.audit_logs`) via `ccip_shared.audit_client`
+- ✅ Request correlation IDs & Redis rate limiting at gateway
 
 ### Pending
-- ⚠️ Cross-organization `Consent` enforcement on clinical/patient read endpoints
-- ⚠️ Row-level security in PostgreSQL
-- ⚠️ Encryption at rest
-- ⚠️ mTLS between services
-- ⚠️ Data masking for sensitive fields
-- ⚠️ Audit logging enforcement
+- ⚠️ Row-level security (RLS) in PostgreSQL
+- ⚠️ Encryption at rest (PostgreSQL/MinIO KMS)
+- ⚠️ mTLS between internal services
 
 **⚠️ This is development software. Do NOT use in production without a full security audit.**
 
@@ -301,6 +307,6 @@ Consult healthcare professionals and legal counsel before deploying in any healt
 
 ---
 
-**Status:** Core microservices (`auth`, `patient`, `organization`, `fhir`, `clinical`, `kg`, `vector`, `graphrag`, `abdm`, `notification`, `audit`, `gateway`) and Next.js portals (`/patient`, `/physician`, `/hospital`, `/admin`) are implemented with 3-tier identity, insurance, and document source-trust verification.
+**Status:** All 12 microservices (`auth`, `patient`, `organization`, `fhir`, `clinical`, `kg`, `vector`, `graphrag`, `abdm`, `notification`, `audit`, `gateway`), Next.js portals (`/patient`, `/physician`, `/hospital`, `/admin`), and P0–P4 India-specific clinical intelligence features are implemented (Alembic `002_*.py` migrations authored for `patient`, `fhir`, `clinical`, and `abdm`).
 
-**Last Updated:** 2026-11-01 23:50 IST
+**Last Updated:** 2026-12-13

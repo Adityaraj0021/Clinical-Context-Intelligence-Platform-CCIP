@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     FHIR_SERVICE_URL: str = "http://fhir-service:8004"
     PATIENT_SERVICE_URL: str = "http://patient-service:8002"
     ORGANIZATION_SERVICE_URL: str = "http://org-service:8003"
+    NOTIFICATION_SERVICE_URL: str = "http://notification-service:8010"
     
     # Entity Resolution Settings
     FUZZY_MATCH_THRESHOLD: float = 0.85  # Similarity threshold for fuzzy matching
@@ -45,6 +46,17 @@ class Settings(BaseSettings):
     # Clinical Context Settings
     MAX_ENTITY_HISTORY_DAYS: int = 1825  # 5 years of clinical history
     ENABLE_ML_DEDUPLICATION: bool = False  # Future: ML-based deduplication
+
+    # Terminology Services (BHTS + CLNtk v3.0)
+    ENABLE_BHTS: bool = True
+    BHTS_BASE_URL: str = "https://www.nrces.in/bhts/api/v1/ts/fhir"
+    BHTS_API_KEY: str = ""
+    ENABLE_CLNTK: bool = False
+    CLNTK_BASE_URL: str = "http://localhost:8090"
+    CLNTK_SEARCH_PATH: str = "/api/v1/search"
+    TERMINOLOGY_TIMEOUT_SECONDS: float = 5.0
+    TERMINOLOGY_CACHE_TTL_SECONDS: int = 86400
+    TERMINOLOGY_MAX_RETRIES: int = 2
     
     class Config:
         env_file = ".env"

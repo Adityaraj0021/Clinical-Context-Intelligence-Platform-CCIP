@@ -20,6 +20,7 @@ from app.embedder import embedder as get_embedder
 from app.qdrant_client import QdrantService
 from app.models import VectorRecord, EmbeddingJob, SearchLog
 from shared.ccip_shared.logging import get_logger
+from shared.ccip_shared.policy import classify_sensitivity_category
 
 logger = get_logger(__name__)
 
@@ -87,7 +88,11 @@ class VectorService:
         vector = await self.embedder.embed_one(text)
         point_id = str(_uuid.uuid4())
 
-        # Build Qdrant payload
+        # Build Qdrant payload (including sensitivity_category for stigma-safe pre-filtering)
+        sensitivity_cat = (extra_payload or {}).get("sensitivity_category") or classify_sensitivity_category(
+            (extra_payload or {}).get("code"),
+            text,
+        )
         payload = {
             "tenant_id": str(self.tenant_id),
             "patient_id": str(patient_id) if patient_id else None,
@@ -95,6 +100,7 @@ class VectorService:
             "source_service": source_service,
             "entity_type": entity_type,
             "text_preview": text[:200],
+            "sensitivity_category": sensitivity_cat,
             **(extra_payload or {}),
         }
 
@@ -257,6 +263,9 @@ class VectorService:
                             "code": e.get("standard_code"),
                             "system": e.get("standard_system"),
                             "confidence": e.get("confidence_score"),
+                            "sensitivity_category": e.get("sensitivity_category")
+                            or classify_sensitivity_category(e.get("standard_code"), text),
+                            "clinical_date": e.get("onset_date"),
                         },
                     })
 
@@ -326,21 +335,26 @@ class VectorService:
         score_threshold: float = 0.6,
         entity_type: Optional[str] = None,
         patient_id: Optional[UUID] = None,
+        excluded_categories: Optional[List[str]] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Embed the query text and find the nearest clinical vectors.
 
-        Filters by tenant (always), patient, and entity_type (optional).
+        Filters by tenant (always), patient, entity_type, and stigma-safe consent exclusions.
         """
         t0 = time.time()
         query_vector = await self.embedder.embed_one(query)
 
-        # Build filters
+        # Build filters (must_not sensitivity_category pushed down to Qdrant Filter)
         filters: Dict[str, Any] = {"tenant_id": str(self.tenant_id)}
         if patient_id:
             filters["patient_id"] = str(patient_id)
         if entity_type:
             filters["entity_type"] = entity_type
+        if excluded_categories:
+            filters["excluded_categories"] = list(excluded_categories)
 
         scored_points = await self.qdrant.search(
             query_vector=query_vector,
@@ -349,20 +363,35 @@ class VectorService:
             filters=filters,
         )
 
-        results = [
-            {
-                "score": sp.score,
-                "entity_type": sp.payload.get("entity_type"),
-                "source_id": sp.payload.get("source_id"),
-                "source_service": sp.payload.get("source_service"),
-                "patient_id": sp.payload.get("patient_id"),
-                "text_preview": sp.payload.get("text_preview"),
-                "code": sp.payload.get("code"),
-                "system": sp.payload.get("system"),
-                "point_id": str(sp.id),
-            }
-            for sp in scored_points
-        ]
+        excluded_set = set(excluded_categories or [])
+        results: List[Dict[str, Any]] = []
+        for sp in scored_points:
+            payload = sp.payload or {}
+            cat = payload.get("sensitivity_category") or classify_sensitivity_category(
+                payload.get("code"), payload.get("text_preview")
+            )
+            if cat and cat in excluded_set:
+                continue
+            cdate = payload.get("clinical_date")
+            if cdate and (date_from or date_to):
+                cday = str(cdate)[:10]
+                if date_from and cday < str(date_from)[:10]:
+                    continue
+                if date_to and cday > str(date_to)[:10]:
+                    continue
+            results.append(
+                {
+                    "score": sp.score,
+                    "entity_type": payload.get("entity_type"),
+                    "source_id": payload.get("source_id"),
+                    "source_service": payload.get("source_service"),
+                    "patient_id": payload.get("patient_id"),
+                    "text_preview": payload.get("text_preview"),
+                    "code": payload.get("code"),
+                    "system": payload.get("system"),
+                    "point_id": str(sp.id),
+                }
+            )
 
         # Log the search
         exec_ms = int((time.time() - t0) * 1000)

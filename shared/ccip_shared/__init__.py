@@ -22,6 +22,21 @@ from ccip_shared.errors import (
     ConflictError,
     ValidationError,
 )
+from ccip_shared.terminology import (
+    BHTSClient,
+    CLNtkClient,
+    LookupResult,
+    NormalizeResult,
+    SubsumesResult,
+    TerminologyCoding,
+    TerminologyConcept,
+    TerminologyPHIError,
+    TerminologySettings,
+    TranslateResult,
+    UnifiedTerminologyClient,
+    ValidateCodeResult,
+    assert_phi_free_terminology_input,
+)
 
 __all__ = [
     "TokenPayload",
@@ -35,4 +50,17 @@ __all__ = [
     "ForbiddenError",
     "ConflictError",
     "ValidationError",
+    "BHTSClient",
+    "CLNtkClient",
+    "LookupResult",
+    "NormalizeResult",
+    "SubsumesResult",
+    "TerminologyCoding",
+    "TerminologyConcept",
+    "TerminologyPHIError",
+    "TerminologySettings",
+    "TranslateResult",
+    "UnifiedTerminologyClient",
+    "ValidateCodeResult",
+    "assert_phi_free_terminology_input",
 ]

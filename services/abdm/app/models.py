@@ -72,6 +72,7 @@ class ConsentArtifact(Base):
     status = Column(String(50), default="REQUESTED")  # REQUESTED, GRANTED, DENIED, REVOKED, EXPIRED
     purpose_code = Column(String(50), default="CAREMGT")
     hi_types = Column(JSONB, default=list)  # DiagnosticReport, Prescription, etc.
+    excluded_categories = Column(JSONB, default=list)  # mental_health, hiv_sti, tuberculosis, reproductive_obgyn
 
     date_range_from = Column(DateTime(timezone=True), nullable=True)
     date_range_to = Column(DateTime(timezone=True), nullable=True)

@@ -51,22 +51,104 @@ export const patientApi = {
   verifyInsurance: (patientId: string) => api.post(`/patients/${patientId}/verify-insurance`),
   getTimeline: (patientId: string) => api.get(`/patients/${patientId}/timeline`),
   listConsents: () => api.get("/patients/consents"),
+  createConsent: (data: {
+    granted_to_user_id?: string;
+    granted_to_org_id?: string;
+    consent_type: "data_access" | "data_share" | "abdm_hip" | "abdm_hiu" | "caregiver";
+    purpose?: string;
+    hi_types?: string[];
+    excluded_categories?: string[];
+    date_range_from?: string;
+    date_range_to?: string;
+    expiry_at?: string;
+  }) => api.post("/patients/consents", data),
   updateConsent: (consentId: string, status: "granted" | "denied" | "revoked") =>
     api.put(`/patients/consents/${consentId}`, { status }),
+  createCaregiverDelegation: (data: {
+    caregiver_user_id: string;
+    relationship?: string;
+    expires_in_days?: number;
+    excluded_categories?: string[];
+  }) => api.post("/patients/caregivers", data),
+  listCaregiverDelegations: () => api.get("/patients/caregivers"),
+  listDelegatedDependents: () => api.get("/patients/caregivers/delegated-to-me"),
+  revokeCaregiverDelegation: (consentId: string) => api.delete(`/patients/caregivers/${consentId}`),
+};
+
+// Clinical intelligence endpoints (entity resolution, FDC/AYUSH safety, conflicts, open loops, lab intelligence)
+export const clinicalApi = {
+  resolveEntities: (patientId: string, entityTypes?: string[], reprocess = false) =>
+    api.post("/clinical/entities/resolve", {
+      patient_id: patientId,
+      entity_types: entityTypes,
+      reprocess,
+    }),
+  listEntities: (patientId: string, entityType?: string) =>
+    api.get(`/clinical/entities?patient_id=${patientId}${entityType ? `&entity_type=${encodeURIComponent(entityType)}` : ""}`),
+  listDuplicates: (patientId: string, status?: string) =>
+    api.get(`/clinical/duplicates?patient_id=${patientId}${status ? `&status=${encodeURIComponent(status)}` : ""}`),
+  resolveDuplicate: (duplicateId: string, resolutionAction: string, resolutionNotes?: string) =>
+    api.post(`/clinical/duplicates/${duplicateId}/resolve`, {
+      resolution_action: resolutionAction,
+      resolution_notes: resolutionNotes,
+    }),
+  listConflicts: (patientId: string, status?: string) =>
+    api.get(`/clinical/conflicts?patient_id=${patientId}${status ? `&status=${encodeURIComponent(status)}` : ""}`),
+  resolveConflict: (conflictId: string, resolvedValue: Record<string, any>, resolutionNotes?: string) =>
+    api.post(`/clinical/conflicts/${conflictId}/resolve`, {
+      resolved_value: resolvedValue,
+      resolution_notes: resolutionNotes,
+    }),
+  listMissingData: (patientId: string, status?: string) =>
+    api.get(`/clinical/missing-data?patient_id=${patientId}${status ? `&status=${encodeURIComponent(status)}` : ""}`),
+  resolveMissingData: (alertId: string, payload: { found_resource_id?: string; resolution_notes?: string }) =>
+    api.post(`/clinical/missing-data/${alertId}/resolve`, payload),
+  normalizeTerm: (term: string, category: "medication" | "observation" | "condition" = "medication") =>
+    api.post(`/clinical/terminology/normalize?term=${encodeURIComponent(term)}&category=${category}`),
+  checkMedicationSafety: (medications: string[], allergies?: string[], patientId?: string) =>
+    api.post("/clinical/medications/safety-check", {
+      medications,
+      allergies: allergies || [],
+      patient_id: patientId || null,
+    }),
+  getLabIntelligence: (patientId: string) =>
+    api.get(`/clinical/patients/${patientId}/lab-intelligence`),
 };
 
 // GraphRAG endpoints
 export const graphragApi = {
-  query: (patientId: string, question: string, specialty = "general") =>
-    api.post<GraphRAGQueryResponse>("/graphrag/query", {
+  query: (patientId: string, question: string, specialty = "general", breakGlassReason?: string) =>
+    api.post<GraphRAGQueryResponse>(
+      "/graphrag/query",
+      {
+        patient_id: patientId,
+        question,
+        specialty,
+        break_glass_reason: breakGlassReason,
+      },
+      breakGlassReason ? { headers: { "X-Break-Glass-Reason": breakGlassReason } } : undefined
+    ),
+  summarize: (
+    patientId: string,
+    specialty = "general",
+    profile: "standard" | "opd_30sec" | "er_5sec" = "standard",
+    breakGlassReason?: string
+  ) =>
+    api.post<GraphRAGSummaryResponse>(
+      "/graphrag/summarize",
+      {
+        patient_id: patientId,
+        specialty,
+        profile,
+        break_glass_reason: breakGlassReason,
+      },
+      breakGlassReason ? { headers: { "X-Break-Glass-Reason": breakGlassReason } } : undefined
+    ),
+  explainVernacular: (patientId: string, language: "en" | "hi" | "mr" | "ta" | "bn" | "te" = "hi") =>
+    api.post("/graphrag/explain/vernacular", {
       patient_id: patientId,
-      question,
-      specialty,
-    }),
-  summarize: (patientId: string, specialty = "general") =>
-    api.post<GraphRAGSummaryResponse>("/graphrag/summarize", {
-      patient_id: patientId,
-      specialty,
+      language,
+      include_discharge: true,
     }),
   getHistory: (patientId: string) => api.get(`/graphrag/patients/${patientId}/history`),
 };
@@ -113,6 +195,24 @@ export const fhirApi = {
     api.get(`/fhir/patients/${patientId}/resources`),
   verifyDocument: (bundleId: string) =>
     api.post(`/fhir/documents/${bundleId}/verify`),
+  listReviewQueue: (patientId?: string) =>
+    api.get(`/fhir/documents/review-queue${patientId ? `?patient_id=${patientId}` : ""}`),
+  reviewDocument: (bundleId: string, approve: boolean, medications: Array<{ medication?: string; dosage_text?: string }>) =>
+    api.post(`/fhir/documents/${bundleId}/review`, { approve, medications }),
+  getDocumentAttachmentUrl: (bundleId: string) =>
+    `${process.env.NEXT_PUBLIC_API_URL || "/api/v1"}/fhir/documents/${bundleId}/attachment`,
+  checkPreAuth: (patientId: string, icd10Code: string, organizationId?: string) =>
+    api.post("/fhir/preauth/check", {
+      patient_id: patientId,
+      icd10_code: icd10Code,
+      organization_id: organizationId || null,
+    }),
+  exportPreAuth: (patientId: string, icd10Code: string, organizationId?: string) =>
+    api.post("/fhir/preauth/export", {
+      patient_id: patientId,
+      icd10_code: icd10Code,
+      organization_id: organizationId || null,
+    }),
   getStatistics: () => api.get("/fhir/statistics"),
   listBundles: (limit = 10) => api.get(`/fhir/bundles?limit=${limit}`),
 };

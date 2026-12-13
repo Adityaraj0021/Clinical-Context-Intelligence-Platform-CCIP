@@ -143,6 +143,18 @@ class MinIOClient:
             logger.error(f"Failed to retrieve bundle from MinIO: {e}")
             raise
     
+    def get_object_bytes(self, object_path: str) -> bytes:
+        """Retrieve raw document bytes from MinIO."""
+        try:
+            response = self.client.get_object(self.bucket, object_path)
+            data = response.read()
+            response.close()
+            response.release_conn()
+            return data
+        except S3Error as e:
+            logger.error(f"Failed to retrieve document bytes from MinIO: {e}")
+            raise
+
     def delete_bundle(self, object_path: str):
         """Delete a bundle from MinIO."""
         try:

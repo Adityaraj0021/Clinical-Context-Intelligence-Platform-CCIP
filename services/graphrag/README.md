@@ -40,10 +40,11 @@ Clinical User / Frontend
 ## Key Features
 
 - **Evidence-Backed Clinical QA:** Every generated answer is grounded in graph relationships and narrative vectors with traceable citations.
-- **Cross-Hospital Conflict Surfacing:** Discrepancies in dosages, diagnoses, or timelines between hospital EHRs are explicitly highlighted in responses.
-- **Uncertainty & Missing Data Alerts:** Missing lab panels, overdue screenings, or sparse records are flagged rather than hallucinated.
-- **Specialty Context Injections:** Generates tailored summaries from specific clinical viewpoints (e.g. cardiology, nephrology, oncology, diabetes).
-- **Audit Logging:** Every query, context bundle, latency, and response is immutably logged in `graphrag_schema.query_history`.
+- **30-Second OPD Brief (`profile="opd_30sec"`):** Zero-scroll 4-block brief (Top 3 Risks/Allergies, Effective Regimen, Out-of-Range Labs with `↑`/`↓` deltas, Unresolved Discrepancies) preserving `sourceTrust`.
+- **5-Second Break-Glass ER Card (`profile="er_5sec"`):** Prioritizes blood group, anticoagulants/insulin, allergies, renal function, and implanted devices; logs `BREAK_GLASS_ACCESS` audit events and triggers `BREAK_GLASS_ALERT` notifications.
+- **Zero-Hallucination Vernacular Explainer:** Generates Morning/Afternoon/Night + Before/After Food schedules in `en`, `hi`, `mr`, `ta`, `bn`, `te` strictly from verified entities while withholding `unverified_draft` items.
+- **LLM Policy & PHI Redaction:** Enforces `ccip_shared.llm_policy.redact_phi` and `is_external_llm_allowed` before outbound LLM calls.
+- **Cross-Hospital Conflict & Missing Data Surfacing:** Queries `clinical-service` with `status="open"` and surfaces discrepancies explicitly.
 
 ---
 
@@ -56,11 +57,12 @@ Clinical User / Frontend
 | `POST` | `/api/v1/graphrag/query` | Ask clinical question using GraphRAG |
 | `GET` | `/api/v1/graphrag/patients/{id}/history` | Retrieve query audit history |
 
-### Clinical Summarization
+### Clinical Summarization & Vernacular Explanation
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/v1/graphrag/summarize` | Specialty-specific longitudinal summary |
+| `POST` | `/api/v1/graphrag/summarize` | Longitudinal summary (`profile`: `standard` \| `opd_30sec` \| `er_5sec`, optional `break_glass_reason`) |
+| `POST` | `/api/v1/graphrag/explain/vernacular` | Zero-hallucination medication schedule in `en`, `hi`, `mr`, `ta`, `bn`, `te` |
 
 ---
 

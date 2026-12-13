@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth";
-import { fhirApi, graphragApi, patientApi } from "@/lib/api";
+import { clinicalApi, fhirApi, graphragApi, patientApi } from "@/lib/api";
 import { mapPatientFhirResources } from "@/lib/labUtils";
 import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/Button";
 import { DocumentUploadCard } from "@/components/DocumentUploadCard";
 import { LabTrendsSection, LabObservationItem } from "@/components/LabTrendsSection";
 import { PhysicianActionsPanel } from "@/components/PhysicianActionsPanel";
+import { PrescriptionReviewQueueCard } from "@/components/PrescriptionReviewQueueCard";
 import {
   Search,
   Sparkles,
@@ -17,6 +18,9 @@ import {
   FileCheck2,
   CheckCircle2,
   ShieldCheck,
+  Siren,
+  Clock,
+  RefreshCw,
 } from "lucide-react";
 
 interface PatientSummary {
@@ -49,11 +53,26 @@ export default function PhysicianPortalPage() {
   const [liveDocs, setLiveDocs] = useState<any[]>([]);
   const [liveLabs, setLiveLabs] = useState<LabObservationItem[]>([]);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [backendConflicts, setBackendConflicts] = useState<any[]>([]);
+  const [backendDuplicates, setBackendDuplicates] = useState<any[]>([]);
+  const [openLoops, setOpenLoops] = useState<any[]>([]);
+  const [derivedEgfr, setDerivedEgfr] = useState<any>(null);
+  const [velocityAlerts, setVelocityAlerts] = useState<any[]>([]);
+  const [resolvingEntities, setResolvingEntities] = useState(false);
+
   const [resolvedConflicts, setResolvedConflicts] = useState<Record<string, { note: string; resolvedAt: string }>>({});
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [resolutionErrors, setResolutionErrors] = useState<Record<string, string>>({});
 
   const [selectedSpecialty, setSelectedSpecialty] = useState("general");
+  const [summaryProfile, setSummaryProfile] = useState<"standard" | "opd_30sec">("opd_30sec");
+  const [opdSections, setOpdSections] = useState<Array<{ title: string; items: string[] }>>([]);
+  const [erCard, setErCard] = useState<any>(null);
+  const [showBreakGlassModal, setShowBreakGlassModal] = useState(false);
+  const [breakGlassReason, setBreakGlassReason] = useState("");
+  const [breakGlassActiveReason, setBreakGlassActiveReason] = useState<string | undefined>(undefined);
+  const [breakGlassLoading, setBreakGlassLoading] = useState(false);
+
   const [queryInput, setQueryInput] = useState("");
   const [qaAnswer, setQaAnswer] = useState<string | null>(null);
   const [assistantAnswer, setAssistantAnswer] = useState<string | null>(null);
@@ -90,6 +109,36 @@ export default function PhysicianPortalPage() {
       setLiveDocs([]);
       setLiveLabs([]);
     }
+
+    try {
+      const [cRes, dRes, mRes, labRes] = await Promise.allSettled([
+        clinicalApi.listConflicts(patientId),
+        clinicalApi.listDuplicates(patientId, "pending"),
+        clinicalApi.listMissingData(patientId, "open"),
+        clinicalApi.getLabIntelligence(patientId),
+      ]);
+      if (cRes.status === "fulfilled") setBackendConflicts(cRes.value.data?.data?.conflicts || []);
+      if (dRes.status === "fulfilled") setBackendDuplicates(dRes.value.data?.data?.duplicates || []);
+      if (mRes.status === "fulfilled") setOpenLoops(mRes.value.data?.data?.alerts || []);
+      if (labRes.status === "fulfilled") {
+        const ldata = labRes.value.data?.data || {};
+        setDerivedEgfr(ldata.derived_egfr || null);
+        setVelocityAlerts(ldata.velocity_alerts || []);
+      }
+    } catch {
+      // keep silent if clinical service unavailable
+    }
+  };
+
+  const handleSyncClinicalEntities = async () => {
+    if (!activePatient) return;
+    setResolvingEntities(true);
+    try {
+      await clinicalApi.resolveEntities(activePatient.id);
+      await loadSelectedPatientResources(activePatient.id);
+    } finally {
+      setResolvingEntities(false);
+    }
   };
 
   useEffect(() => {
@@ -102,6 +151,9 @@ export default function PhysicianPortalPage() {
       loadSelectedPatientResources(activePatient.id);
       setQaAnswer(null);
       setAssistantAnswer(null);
+      setOpdSections([]);
+      setErCard(null);
+      setBreakGlassActiveReason(undefined);
       setCitations([]);
       setResolvedConflicts({});
       setResolutionNotes({});
@@ -139,13 +191,19 @@ export default function PhysicianPortalPage() {
     if (!activePatient) return;
     setSynthesizing(true);
     try {
-      const res = await graphragApi.summarize(activePatient.id, selectedSpecialty);
+      const res = await graphragApi.summarize(
+        activePatient.id,
+        selectedSpecialty,
+        summaryProfile,
+        breakGlassActiveReason
+      );
       const raw: any = res.data;
       const data = raw?.data || raw;
       const isMock = data?.is_mock || data?.llm_model === "mock-clinical-synthesizer";
       const isDegraded = Boolean(data?.degraded);
       const text = data?.summary_text || data?.summary || data?.answer;
-      if (isMock || !text) {
+      setOpdSections(data?.opd_sections || []);
+      if (isMock && (!data?.opd_sections || data.opd_sections.length === 0)) {
         setQaAnswer(`[Local Lab Fallback — Mock/Unavailable LLM] ${buildLocalSummaryFallback()}`);
         setCitations([]);
       } else {
@@ -153,6 +211,7 @@ export default function PhysicianPortalPage() {
         setCitations(data?.citations || []);
       }
     } catch {
+      setOpdSections([]);
       setQaAnswer(`[Offline Fallback — GraphRAG Unavailable] ${buildLocalSummaryFallback()}`);
       setCitations([]);
     } finally {
@@ -160,11 +219,33 @@ export default function PhysicianPortalPage() {
     }
   };
 
+  const handleInvokeBreakGlass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePatient || !breakGlassReason.trim()) return;
+    setBreakGlassLoading(true);
+    try {
+      const reason = breakGlassReason.trim();
+      setBreakGlassActiveReason(reason);
+      const res = await graphragApi.summarize(activePatient.id, "emergency", "er_5sec", reason);
+      const raw: any = res.data;
+      const data = raw?.data || raw;
+      setErCard(data?.er_card || null);
+      setShowBreakGlassModal(false);
+    } finally {
+      setBreakGlassLoading(false);
+    }
+  };
+
   const handleAskQuestion = async () => {
     if (!activePatient || !queryInput.trim()) return;
     setAskingAi(true);
     try {
-      const res = await graphragApi.query(activePatient.id, queryInput.trim(), selectedSpecialty);
+      const res = await graphragApi.query(
+        activePatient.id,
+        queryInput.trim(),
+        selectedSpecialty,
+        breakGlassActiveReason
+      );
       const raw: any = res.data;
       const data = raw?.data || raw;
       const isMock = data?.is_mock || data?.llm_model === "mock-clinical-synthesizer";
@@ -219,7 +300,7 @@ export default function PhysicianPortalPage() {
     return conflicts;
   }, [liveLabs]);
 
-  const handleResolveConflict = (conflictId: string) => {
+  const handleResolveConflict = async (conflictId: string, isBackendRecord = false) => {
     const note = (resolutionNotes[conflictId] || "").trim();
     if (!note) {
       setResolutionErrors((prev) => ({
@@ -229,6 +310,18 @@ export default function PhysicianPortalPage() {
       return;
     }
     setResolutionErrors((prev) => ({ ...prev, [conflictId]: "" }));
+    if (isBackendRecord) {
+      try {
+        await clinicalApi.resolveConflict(conflictId, { resolved_note: note }, note);
+        if (activePatient) await loadSelectedPatientResources(activePatient.id);
+      } catch (err: any) {
+        setResolutionErrors((prev) => ({
+          ...prev,
+          [conflictId]: err?.response?.data?.message || "Failed to persist resolution",
+        }));
+        return;
+      }
+    }
     setResolvedConflicts((prev) => ({
       ...prev,
       [conflictId]: { note, resolvedAt: new Date().toLocaleTimeString() },
@@ -308,6 +401,22 @@ export default function PhysicianPortalPage() {
           <Button size="sm" variant="outline" onClick={() => loadPatients(searchQuery)} disabled={loadingPatients}>
             {loadingPatients ? "Searching..." : "Find Patient"}
           </Button>
+          {activePatient && (
+            <>
+              <Button size="sm" variant="outline" onClick={handleSyncClinicalEntities} disabled={resolvingEntities}>
+                <RefreshCw className={`h-3.5 w-3.5 mr-1 ${resolvingEntities ? "animate-spin" : ""}`} />
+                {resolvingEntities ? "Resolving..." : "Resolve Clinical"}
+              </Button>
+              <Button
+                size="sm"
+                className="bg-rose-600 hover:bg-rose-700 text-white"
+                onClick={() => setShowBreakGlassModal(true)}
+              >
+                <Siren className="h-3.5 w-3.5 mr-1" />
+                Break-Glass ER
+              </Button>
+            </>
+          )}
           {patients.length > 0 && (
             <select
               value={activePatient?.id || ""}
@@ -328,6 +437,77 @@ export default function PhysicianPortalPage() {
         </div>
       </div>
 
+      {/* Break-Glass Emergency Modal */}
+      {showBreakGlassModal && activePatient && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleInvokeBreakGlass}
+            className="bg-white rounded-xl border border-rose-300 shadow-xl max-w-md w-full p-5 space-y-4"
+          >
+            <div className="flex items-center space-x-2 text-rose-700 font-bold text-sm">
+              <Siren className="h-5 w-5" />
+              <span>Emergency Break-Glass Access ({patientFullName})</span>
+            </div>
+            <p className="text-xs text-slate-600">
+              Break-glass bypasses consent filters for emergency stabilization, records an immutable audit event, and notifies the patient / emergency contact.
+            </p>
+            <textarea
+              required
+              rows={3}
+              value={breakGlassReason}
+              onChange={(e) => setBreakGlassReason(e.target.value)}
+              placeholder="Mandatory clinical justification (e.g. Unconscious trauma arrival in ER, suspected ACS)..."
+              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="outline" onClick={() => setShowBreakGlassModal(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" className="bg-rose-600 hover:bg-rose-700 text-white" disabled={breakGlassLoading}>
+                {breakGlassLoading ? "Generating ER Card..." : "Invoke Break-Glass & Load ER Card"}
+              </Button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 5-Second ER Golden-Hour Card */}
+      {erCard && (
+        <Card
+          title="5-Second ER Golden-Hour Card (Break-Glass Active)"
+          subtitle={`Audited Emergency Justification: ${breakGlassActiveReason || "ER Access"}`}
+        >
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg">
+              <div className="text-[11px] font-semibold text-rose-700 uppercase">Blood Group</div>
+              <div className="text-lg font-bold text-rose-900 mt-1">{erCard.blood_group || "Unknown"}</div>
+            </div>
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg">
+              <div className="text-[11px] font-semibold text-amber-800 uppercase">Anticoagulants / Insulin</div>
+              <div className="mt-1 font-medium text-amber-950">
+                {(erCard.active_anticoagulants_and_insulin || []).join(", ") || "None recorded"}
+              </div>
+            </div>
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg">
+              <div className="text-[11px] font-semibold text-rose-700 uppercase">Drug Allergies</div>
+              <div className="mt-1 font-medium text-rose-950">
+                {(erCard.drug_allergies || []).join(", ") || "None documented"}
+              </div>
+            </div>
+            <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg">
+              <div className="text-[11px] font-semibold text-blue-700 uppercase">Renal (Cr / eGFR)</div>
+              <div className="mt-1 font-medium text-blue-950">{erCard.latest_renal_function || "Not recorded"}</div>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="text-[11px] font-semibold text-slate-600 uppercase">Implanted Devices</div>
+              <div className="mt-1 font-medium text-slate-900">
+                {(erCard.implanted_devices || []).join(", ") || "None documented"}
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
+
       {/* Main Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-6">
@@ -341,7 +521,12 @@ export default function PhysicianPortalPage() {
           )}
 
           {liveLabs.length > 0 ? (
-            <LabTrendsSection observations={liveLabs} isLive />
+            <LabTrendsSection
+              observations={liveLabs}
+              isLive
+              derivedEgfr={derivedEgfr}
+              velocityAlerts={velocityAlerts}
+            />
           ) : (
             <Card
               title="Patient Lab Results"
@@ -349,6 +534,13 @@ export default function PhysicianPortalPage() {
             >
               <p className="text-xs text-slate-500">No lab observations found for {patientFullName} yet.</p>
             </Card>
+          )}
+
+          {activePatient && (
+            <PrescriptionReviewQueueCard
+              patientId={activePatient.id}
+              onPromoted={() => loadSelectedPatientResources(activePatient.id)}
+            />
           )}
 
           {/* Document Verification Queue */}
@@ -404,6 +596,14 @@ export default function PhysicianPortalPage() {
             action={
               <div className="flex items-center space-x-2">
                 <select
+                  value={summaryProfile}
+                  onChange={(e) => setSummaryProfile(e.target.value as "standard" | "opd_30sec")}
+                  className="text-xs border border-slate-300 rounded-md px-2 py-1 bg-white focus:outline-none"
+                >
+                  <option value="opd_30sec">30-Sec OPD Brief</option>
+                  <option value="standard">Full Specialty Summary</option>
+                </select>
+                <select
                   value={selectedSpecialty}
                   onChange={(e) => setSelectedSpecialty(e.target.value)}
                   className="text-xs border border-slate-300 rounded-md px-2 py-1 bg-white focus:outline-none"
@@ -421,7 +621,21 @@ export default function PhysicianPortalPage() {
             }
           >
             <div className="space-y-4">
-              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs leading-relaxed text-slate-800">
+              {opdSections.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {opdSections.map((sec, idx) => (
+                    <div key={idx} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 text-xs">
+                      <div className="font-bold text-slate-900">{sec.title}</div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-slate-700">
+                        {sec.items.map((item, j) => (
+                          <li key={j}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs leading-relaxed text-slate-800 whitespace-pre-wrap">
                 {qaAnswer || (
                   <span className="text-slate-400 italic">
                     Click &quot;Synthesize Context&quot; to run GraphRAG across ingested records and lab findings for{" "}
@@ -486,8 +700,48 @@ export default function PhysicianPortalPage() {
 
         {/* Right Col: Cross-Hospital Conflicts & Clinical Actions */}
         <div className="space-y-6">
-          <Card title="Cross-Hospital Conflicts" subtitle="Conflicting values or statuses across facilities">
+          <Card title="Cross-Hospital Conflicts" subtitle="Persisted & live conflicting values across facilities">
             <div className="space-y-3">
+              {backendConflicts.map((c) => {
+                const isResolved = c.status === "resolved" || Boolean(resolvedConflicts[c.id]);
+                const errMsg = resolutionErrors[c.id];
+                return (
+                  <div
+                    key={c.id}
+                    className={`p-3 rounded-lg border text-xs space-y-2 ${
+                      isResolved ? "bg-slate-50 border-slate-200 text-slate-600" : "bg-rose-50 border-rose-200 text-rose-900"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center space-x-1.5 font-bold">
+                        <AlertTriangle className={`h-4 w-4 ${isResolved ? "text-slate-400" : "text-rose-600"}`} />
+                        <span>{c.conflict_type?.toUpperCase()}: {c.field_name}</span>
+                      </div>
+                      <Badge variant={isResolved ? "emerald" : "rose"}>{isResolved ? "Resolved" : c.severity}</Badge>
+                    </div>
+                    <p className="text-[11px] leading-tight">{c.description}</p>
+                    {!isResolved && (
+                      <div className="space-y-1.5 pt-1">
+                        <textarea
+                          rows={2}
+                          value={resolutionNotes[c.id] || ""}
+                          onChange={(e) => {
+                            setResolutionNotes((prev) => ({ ...prev, [c.id]: e.target.value }));
+                            if (errMsg) setResolutionErrors((prev) => ({ ...prev, [c.id]: "" }));
+                          }}
+                          placeholder="Clinical resolution note (persisted to clinical-service)..."
+                          className="w-full px-2 py-1.5 text-[11px] bg-white border border-rose-300 rounded"
+                        />
+                        {errMsg && <p className="text-[11px] text-rose-700 font-medium">{errMsg}</p>}
+                        <Button type="button" size="sm" variant="outline" onClick={() => handleResolveConflict(c.id, true)}>
+                          Resolve &amp; Persist
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
               {crossHospitalConflicts.length > 0 ? (
                 crossHospitalConflicts.map((conflict) => {
                   const resolved = resolvedConflicts[conflict.id];
@@ -530,7 +784,7 @@ export default function PhysicianPortalPage() {
                             type="button"
                             size="sm"
                             variant="outline"
-                            onClick={() => handleResolveConflict(conflict.id)}
+                            onClick={() => handleResolveConflict(conflict.id, false)}
                           >
                             Resolve Conflict
                           </Button>
@@ -539,10 +793,58 @@ export default function PhysicianPortalPage() {
                     </div>
                   );
                 })
-              ) : (
+              ) : backendConflicts.length === 0 ? (
                 <p className="text-xs text-slate-500">
                   No cross-hospital conflicts detected across this patient&apos;s reports.
                 </p>
+              ) : null}
+            </div>
+          </Card>
+
+          {/* Overdue Critical Follow-Ups & Duplicate Alerts */}
+          <Card title="Open Follow-Up Loops & Duplicates" subtitle="Diagnostic loop closure & duplicate entity queue">
+            <div className="space-y-2.5 text-xs">
+              {openLoops.length === 0 && backendDuplicates.length === 0 ? (
+                <p className="text-slate-500">No pending diagnostic follow-ups or duplicate alerts.</p>
+              ) : (
+                <>
+                  {openLoops.map((loop) => (
+                    <div key={loop.id} className="p-2.5 rounded border border-amber-200 bg-amber-50 space-y-1">
+                      <div className="flex items-center justify-between font-semibold text-amber-900">
+                        <span className="flex items-center space-x-1">
+                          <Clock className="h-3.5 w-3.5 text-amber-600" />
+                          <span>{loop.expected_field || loop.data_type}</span>
+                        </span>
+                        <Badge variant={loop.risk_tier === "critical" ? "rose" : "amber"}>
+                          {loop.risk_tier || loop.priority}
+                        </Badge>
+                      </div>
+                      <div className="text-[11px] text-amber-800">{loop.context}</div>
+                    </div>
+                  ))}
+                  {backendDuplicates.map((dup) => (
+                    <div key={dup.id} className="p-2.5 rounded border border-blue-200 bg-blue-50 flex items-center justify-between">
+                      <div>
+                        <div className="font-semibold text-blue-900">
+                          Duplicate {dup.resource_type} ({Math.round((dup.similarity_score || 0) * 100)}%)
+                        </div>
+                        <div className="text-[11px] text-blue-700">
+                          {dup.is_cross_hospital ? "Cross-hospital duplicate" : "Same-facility duplicate"}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={async () => {
+                          await clinicalApi.resolveDuplicate(dup.id, "merge", "Confirmed merge in Physician Portal");
+                          if (activePatient) await loadSelectedPatientResources(activePatient.id);
+                        }}
+                      >
+                        Merge
+                      </Button>
+                    </div>
+                  ))}
+                </>
               )}
             </div>
           </Card>

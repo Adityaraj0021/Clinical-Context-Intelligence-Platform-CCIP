@@ -414,6 +414,28 @@ services:
     networks:
       - ccip-network
 
+  # ---------------------------------------------------------------------------
+  # Optional Local Terminology Server (C-DAC CLNtk v3.0 for LOINC / CLCI)
+  # Start with: docker compose --profile terminology up -d clntk
+  # ---------------------------------------------------------------------------
+  clntk:
+    image: ${CLNTK_IMAGE:-ghcr.io/cdac-india/clntk:3.0}
+    container_name: ccip-clntk
+    profiles:
+      - terminology
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${CLNTK_PORT:-8090}:8080"
+    volumes:
+      - clntk_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ccip-network
+
 volumes:
   postgres_data:
   neo4j_data:
@@ -422,6 +444,7 @@ volumes:
   minio_data:
   prometheus_data:
   grafana_data:
+  clntk_data:
 
 networks:
   ccip-network:

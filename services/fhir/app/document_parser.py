@@ -38,6 +38,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.ocr_pipeline import run_tiered_image_ocr, run_tiered_pdf_ocr
+from app.prescription_normalizer import extract_prescription_candidates, looks_like_prescription
+
 
 SUPPORTED_EXTENSIONS = {
     ".pdf": "pdf",
@@ -142,6 +145,15 @@ def parse_document(filename: str, content_type: str | None, data: bytes) -> Pars
     if doc.extracted_text:
         _fill_identifiers_from_text(doc.extracted_text, doc.patient_identifiers)
         _fill_report_metadata_from_text(doc.extracted_text, doc.metadata)
+        if not doc.metadata.get("medications") and looks_like_prescription(doc.extracted_text, filename):
+            meds, ambiguous = extract_prescription_candidates(
+                doc.extracted_text,
+                base_confidence=float(doc.metadata.get("average_confidence", 0.85)),
+            )
+            if meds:
+                doc.metadata["medications"] = [m.model_dump() for m in meds]
+                doc.metadata["ambiguous_tokens"] = ambiguous
+                doc.document_type = "Prescription"
     for obs in doc.observations:
         if not obs.get("status"):
             obs["status"] = evaluate_observation_status(obs.get("value"), obs.get("reference_range"))
@@ -290,30 +302,44 @@ def _parse_hl7_v2(data: bytes) -> ParsedDocument:
 
 
 def _parse_pdf(data: bytes) -> ParsedDocument:
-    from pypdf import PdfReader
-
-    reader = PdfReader(io.BytesIO(data))
-    pages = [page.extract_text() or "" for page in reader.pages]
-    text = "\n".join(p for p in pages if p.strip())
+    ocr_res = run_tiered_pdf_ocr(data)
+    doc_type = "Prescription" if ocr_res.medications and not ocr_res.is_handwritten is False else "DiagnosticReport"
     return ParsedDocument(
         detected_format="pdf",
-        document_type="DiagnosticReport",
-        extracted_text=text,
-        metadata={"page_count": len(reader.pages)},
+        document_type="Prescription" if ocr_res.medications else doc_type,
+        extracted_text=ocr_res.extracted_text,
+        metadata={
+            "page_count": ocr_res.page_count,
+            "extraction_tier": ocr_res.extraction_tier,
+            "average_confidence": ocr_res.average_confidence,
+            "is_handwritten": ocr_res.is_handwritten,
+            "escalations": ocr_res.escalations,
+            "ambiguous_tokens": ocr_res.ambiguous_tokens,
+            "medications": ocr_res.medications,
+        },
     )
 
 
 def _parse_image(data: bytes) -> ParsedDocument:
     from PIL import Image
-    import pytesseract
 
     image = Image.open(io.BytesIO(data))
-    text = pytesseract.image_to_string(image)
+    ocr_res = run_tiered_image_ocr(data)
     return ParsedDocument(
         detected_format="image",
-        document_type="DiagnosticReport",
-        extracted_text=text.strip(),
-        metadata={"width": image.width, "height": image.height, "image_format": image.format},
+        document_type="Prescription" if (ocr_res.medications or ocr_res.is_handwritten) else "DiagnosticReport",
+        extracted_text=ocr_res.extracted_text,
+        metadata={
+            "width": image.width,
+            "height": image.height,
+            "image_format": image.format,
+            "extraction_tier": ocr_res.extraction_tier,
+            "average_confidence": ocr_res.average_confidence,
+            "is_handwritten": ocr_res.is_handwritten,
+            "escalations": ocr_res.escalations,
+            "ambiguous_tokens": ocr_res.ambiguous_tokens,
+            "medications": ocr_res.medications,
+        },
     )
 
 

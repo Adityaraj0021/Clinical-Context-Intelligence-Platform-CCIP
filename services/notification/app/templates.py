@@ -44,6 +44,29 @@ DEFAULT_TEMPLATES = {
             "Prompt scheduling is advised to maintain comprehensive clinical monitoring."
         ),
     },
+    "OVERDUE_CRITICAL_FOLLOWUP": {
+        "subject": "URGENT FOLLOW-UP OVERDUE: {{ investigation_name }} for {{ patient_name }}",
+        "body": (
+            "Dear {{ recipient_name | default('Care Team / Patient') }},\n\n"
+            "A {{ risk_tier | upper }} follow-up investigation has exceeded its recommended window:\n"
+            "- Investigation: {{ investigation_name }} ({{ code }})\n"
+            "- Due Date: {{ due_at }}\n"
+            "- Clinical Context: {{ reason }}\n\n"
+            "Please complete or verify this investigation promptly."
+        ),
+    },
+    "BREAK_GLASS_ALERT": {
+        "subject": "EMERGENCY BREAK-GLASS ACCESS ALERT — CCIP",
+        "body": (
+            "Dear {{ recipient_name | default('Patient / Emergency Contact') }},\n\n"
+            "Emergency Break-Glass access was invoked for your clinical records:\n"
+            "- Accessed By User ID: {{ actor_user_id }}\n"
+            "- Role: {{ actor_role }}\n"
+            "- Justification Recorded: {{ break_glass_reason }}\n"
+            "- Timestamp (UTC): {{ accessed_at }}\n\n"
+            "This event has been permanently recorded in the immutable CCIP audit log."
+        ),
+    },
     "GENERAL_NOTICE": {
         "subject": "{{ subject | default('CCIP System Notification') }}",
         "body": "{{ message }}",

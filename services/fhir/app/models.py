@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, ForeignKey, Index, Integer,
+    Boolean, Column, DateTime, Float, ForeignKey, Index, Integer,
     String, Text, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -108,9 +108,15 @@ class FHIRResource(Base):
     source_organization_name = Column(String(255))
     source_url = Column(String(500))
     
-    # Status
+    # Status & Provenance / Quarantine
     status = Column(String(50), default="active")  # active, superseded, deleted
     is_deleted = Column(Boolean, default=False)
+    source_trust = Column(String(50), default="hospital_verified")  # hospital_verified | patient_self_uploaded
+    review_state = Column(String(50), default="verified")  # verified | unverified_draft
+    extraction_tier = Column(String(30))  # tier1_native_pdf | tier2_rapidocr | tier3_vlm
+    extraction_confidence = Column(Float)
+    sensitivity_category = Column(String(50))  # mental_health | hiv_sti | tuberculosis | reproductive_obgyn
+    clinical_recorded_at = Column(DateTime(timezone=True))
     
     # Timestamps
     resource_created_at = Column(DateTime(timezone=True))  # From FHIR meta.lastUpdated

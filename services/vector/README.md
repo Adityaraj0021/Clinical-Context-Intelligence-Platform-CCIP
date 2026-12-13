@@ -60,8 +60,10 @@ Set `EMBEDDING_PROVIDER=openai` (default) or `EMBEDDING_PROVIDER=local` in your 
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/v1/vector/search/semantic` | Semantic similarity search |
+| `POST` | `/api/v1/vector/search/semantic` | Semantic similarity search (enforces Qdrant `Filter(must_not=...)` stigma exclusions & date bounds via `ConsentScope`) |
 | `POST` | `/api/v1/vector/search/hybrid` | Vector + metadata filter search |
+
+> **Stigma-Safe Tagging:** `embed_and_store` and `embed_patient_entities` automatically tag vectors with `sensitivity_category` (`mental_health`, `hiv_sti`, `tuberculosis`, `reproductive_obgyn`) and `clinical_date` so excluded categories are filtered inside Qdrant before reaching GraphRAG.
 
 ### Statistics
 

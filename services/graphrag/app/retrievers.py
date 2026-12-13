@@ -158,7 +158,7 @@ class ClinicalDataQualityRetriever:
             resp = await self.http.get(
                 f"{self.base_url}/api/v1/clinical/conflicts",
                 headers=headers,
-                params={"patient_id": str(patient_id), "status": "detected"},
+                params={"patient_id": str(patient_id), "status": "open"},
             )
             resp.raise_for_status()
             payload = resp.json().get("data") or {}
@@ -174,7 +174,7 @@ class ClinicalDataQualityRetriever:
             resp = await self.http.get(
                 f"{self.base_url}/api/v1/clinical/missing-data",
                 headers=headers,
-                params={"patient_id": str(patient_id), "status": "active"},
+                params={"patient_id": str(patient_id), "status": "open"},
             )
             resp.raise_for_status()
             payload = resp.json().get("data") or {}

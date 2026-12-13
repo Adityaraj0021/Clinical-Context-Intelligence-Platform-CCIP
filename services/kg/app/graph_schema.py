@@ -18,6 +18,7 @@ class NodeType(str, Enum):
     ENCOUNTER = "Encounter"
     ORGANIZATION = "Organization"
     PRACTITIONER = "Practitioner"
+    INVESTIGATION_ORDER = "InvestigationOrder"
 
 
 class RelationshipType(str, Enum):
@@ -45,6 +46,10 @@ class RelationshipType(str, Enum):
     # Organizational relationships
     TREATED_AT = "TREATED_AT"  # Encounter -> Organization
     TREATED_BY = "TREATED_BY"  # Encounter -> Practitioner
+
+    # Open-loop diagnostic & referral closure relationships
+    ADVISED_INVESTIGATION = "ADVISED_INVESTIGATION"  # Patient -> InvestigationOrder
+    FULFILLED_BY = "FULFILLED_BY"  # InvestigationOrder -> Observation/DiagnosticReport
 
 
 # Graph schema definition
@@ -84,6 +89,11 @@ GRAPH_SCHEMA = {
             "required_props": ["org_id", "tenant_id", "name"],
             "indexed_props": ["org_id", "tenant_id"],
             "unique_constraint": ["org_id", "tenant_id"]
+        },
+        NodeType.INVESTIGATION_ORDER: {
+            "required_props": ["order_id", "tenant_id", "name"],
+            "indexed_props": ["order_id", "tenant_id", "code", "status"],
+            "unique_constraint": ["order_id", "tenant_id"]
         },
     },
     "relationships": {
@@ -134,6 +144,18 @@ GRAPH_SCHEMA = {
             "to": NodeType.CONDITION,
             "required_props": [],
             "indexed_props": []
+        },
+        RelationshipType.ADVISED_INVESTIGATION: {
+            "from": NodeType.PATIENT,
+            "to": NodeType.INVESTIGATION_ORDER,
+            "required_props": ["status"],
+            "indexed_props": ["status", "risk_tier"]
+        },
+        RelationshipType.FULFILLED_BY: {
+            "from": NodeType.INVESTIGATION_ORDER,
+            "to": NodeType.OBSERVATION,
+            "required_props": [],
+            "indexed_props": ["fulfilled_at"]
         },
     }
 }

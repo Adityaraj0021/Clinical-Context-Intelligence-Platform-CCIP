@@ -8,11 +8,11 @@ from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.ccip_shared import errors
-from shared.ccip_shared.auth import authorize_patient_access, get_current_user, require_role
+from shared.ccip_shared.auth import authorize_patient_access, extract_break_glass_reason, get_current_user, require_role
 from shared.ccip_shared.schemas import APIResponse, UserContext, UserRole
 from app.database import get_db
 from app.schemas import (
@@ -26,6 +26,9 @@ from app.schemas import (
     DuplicateResponse,
     FuzzyMatchRequest,
     FuzzyMatchResponse,
+    IngredientSpecSchema,
+    MedicationSafetyRequest,
+    MedicationSafetyResponse,
     MissingDataListResponse,
     MissingDataAlertResponse,
     ResolveConflictRequest,
@@ -35,6 +38,7 @@ from app.schemas import (
     ResolveMissingDataRequest,
     ResolvedEntityDetailResponse,
     ResolvedEntityResponse,
+    SafetyAlertSchema,
 )
 from app.service import ClinicalService
 
@@ -88,6 +92,7 @@ async def resolve_entities(
     dependencies=[Depends(require_role(UserRole.PHYSICIAN, UserRole.ADMIN, UserRole.PATIENT))]
 )
 async def list_resolved_entities(
+    request: Request,
     patient_id: UUID = Query(..., description="Patient UUID"),
     entity_type: Optional[str] = Query(None, description="Filter by entity type"),
     limit: int = Query(50, ge=1, le=100),
@@ -95,12 +100,21 @@ async def list_resolved_entities(
     db: AsyncSession = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),
 ):
-    """List resolved entities for a patient."""
-    await authorize_patient_access(db, current_user, patient_id)
+    """List resolved entities for a patient (enforces stigma-safe consent scope)."""
+    decision = await authorize_patient_access(
+        db,
+        current_user,
+        patient_id,
+        break_glass_reason=extract_break_glass_reason(request),
+    )
     service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         entities, total = await service.get_resolved_entities(
-            patient_id, entity_type, limit, offset
+            patient_id,
+            entity_type,
+            limit,
+            offset,
+            consent_scope=getattr(decision, "scope", None),
         )
         return APIResponse(
             success=True,
@@ -133,6 +147,8 @@ async def get_resolved_entity(
     
     if not entity:
         raise errors.NotFoundError("Resolved entity not found")
+
+    await authorize_patient_access(db, current_user, entity.patient_id)
     
     return APIResponse(
         success=True,
@@ -158,6 +174,7 @@ async def list_duplicates(
     current_user: UserContext = Depends(get_current_user),
 ):
     """List detected duplicates for a patient."""
+    await authorize_patient_access(db, current_user, patient_id)
     service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         duplicates, total = await service.get_duplicates(
@@ -201,6 +218,8 @@ async def resolve_duplicate(
     
     if not duplicate:
         raise errors.NotFoundError("Duplicate not found")
+
+    await authorize_patient_access(db, current_user, duplicate.patient_id)
     
     # Update duplicate
     duplicate.status = "resolved"
@@ -236,6 +255,7 @@ async def list_conflicts(
     current_user: UserContext = Depends(get_current_user),
 ):
     """List detected conflicts for a patient."""
+    await authorize_patient_access(db, current_user, patient_id)
     service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         conflicts, total = await service.get_conflicts(
@@ -279,6 +299,8 @@ async def resolve_conflict(
     
     if not conflict:
         raise errors.NotFoundError("Conflict not found")
+
+    await authorize_patient_access(db, current_user, conflict.patient_id)
     
     # Update conflict
     conflict.status = "resolved"
@@ -314,6 +336,7 @@ async def list_missing_data_alerts(
     current_user: UserContext = Depends(get_current_user),
 ):
     """List missing data alerts for a patient."""
+    await authorize_patient_access(db, current_user, patient_id)
     service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
     try:
         alerts, total = await service.get_missing_data_alerts(
@@ -357,6 +380,8 @@ async def resolve_missing_data_alert(
     
     if not alert:
         raise errors.NotFoundError("Missing data alert not found")
+
+    await authorize_patient_access(db, current_user, alert.patient_id)
     
     # Update alert
     alert.status = "found" if request.found_resource_id else "not_applicable"
@@ -372,6 +397,51 @@ async def resolve_missing_data_alert(
         success=True,
         data=MissingDataAlertResponse.model_validate(alert)
     )
+
+
+@router.get(
+    "/patients/{patient_id}/lab-intelligence",
+    dependencies=[Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT))],
+)
+async def get_patient_lab_intelligence(
+    patient_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Return unit-normalized lab trends, same-sample deduplicated values, CKD-EPI eGFR, and velocity alerts."""
+    await authorize_patient_access(db, current_user, patient_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
+    try:
+        data = await service.get_lab_intelligence(patient_id)
+        return APIResponse(success=True, data=data)
+    finally:
+        await service.close()
+
+
+@router.post(
+    "/patients/{patient_id}/open-loops/close",
+    dependencies=[Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT))],
+)
+async def close_patient_open_loops(
+    patient_id: UUID,
+    result_resource: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Automatically close open diagnostic follow-up loops matching an incoming Observation/DiagnosticReport."""
+    await authorize_patient_access(db, current_user, patient_id)
+    service = ClinicalService(db, current_user.tenant_id, current_user.user_id, current_user.role.value)
+    try:
+        closed = await service.close_open_loops_for_result(patient_id, result_resource)
+        return APIResponse(
+            success=True,
+            data={
+                "closed_count": len(closed),
+                "closed_alerts": [MissingDataAlertResponse.model_validate(a) for a in closed],
+            },
+        )
+    finally:
+        await service.close()
 
 
 # =============================================================================
@@ -565,41 +635,170 @@ async def fuzzy_match_entity(
 )
 async def normalize_clinical_term(
     term: str = Query(..., description="Raw clinical term or Indian drug brand"),
-    category: str = Query("medication", description="medication | observation | condition"),
+    category: str = Query("medication", description="medication | observation | condition | loinc | clci | snomed | icd10 | cdci"),
+    use_remote: bool = Query(False, description="Query unified BHTS / CLNtk v3.0 terminology services"),
 ):
-    """Normalize a medication brand, lab test, or condition to RxNorm / LOINC / ICD-10."""
+    """
+    Normalize a medication brand, FDC, AYUSH herb, lab test, or condition
+    using local Indian rules plus optional unified BHTS / CLNtk v3.0 lookup.
+    """
+    from dataclasses import asdict
+    from app.service import _build_clinical_terminology_client
     from app.terminology import normalize_term
 
-    res = normalize_term(term, category=category)
+    local_category = {
+        "loinc": "observation",
+        "clci": "observation",
+        "lab": "observation",
+        "snomed": "condition",
+        "icd10": "condition",
+        "diagnosis": "condition",
+        "cdci": "medication",
+    }.get(category.lower(), category)
+    res = normalize_term(term, category=local_category)
+
+    remote_data: dict[str, Any] | None = None
+    if use_remote:
+        remote_category = {
+            "observation": "loinc",
+            "condition": "snomed",
+            "medication": "cdci",
+        }.get(category.lower(), category)
+        client = _build_clinical_terminology_client()
+        try:
+            remote_res = await client.normalize_term(term, category=remote_category)
+        finally:
+            await client.close()
+
+        remote_data = {
+            "status": remote_res.status,
+            "provider": remote_res.provider,
+            "cached": remote_res.cached,
+            "error": remote_res.error,
+        }
+        if remote_res.status == "ok" and remote_res.best_match is not None:
+            remote_data["best_match"] = remote_res.best_match.model_dump()
+
+    canonical_system = (
+        remote_data["best_match"]["system"]
+        if remote_data and remote_data.get("best_match") and res.code == "UNMAPPED"
+        else res.system
+    )
+    canonical_code = (
+        remote_data["best_match"]["code"]
+        if remote_data and remote_data.get("best_match") and res.code == "UNMAPPED"
+        else res.code
+    )
+    canonical_display = (
+        remote_data["best_match"]["display"]
+        if remote_data and remote_data.get("best_match") and res.code == "UNMAPPED"
+        else res.canonical_name
+    )
+
+    payload: dict[str, Any] = {
+        "original": res.original,
+        "canonical_name": canonical_display,
+        "system": canonical_system,
+        "code": canonical_code,
+        "drug_class": res.drug_class,
+        "is_fdc": res.is_fdc,
+        "is_ayush": res.is_ayush,
+        "ingredients": [asdict(ing) for ing in res.ingredients],
+    }
+    if remote_data is not None:
+        payload["remote_terminology"] = remote_data
+
+    return APIResponse(success=True, data=payload)
+
+
+async def _execute_medication_safety(
+    payload: MedicationSafetyRequest,
+    db: AsyncSession,
+    current_user: UserContext,
+) -> APIResponse[MedicationSafetyResponse]:
+    from dataclasses import asdict
+    from sqlalchemy import select
+    from app.models import ResolvedEntity
+    from app.medication_safety import check_medication_safety
+    from app.terminology import decompose_medication
+
+    all_meds = list(payload.medications)
+    if payload.patient_id is not None:
+        await authorize_patient_access(db, current_user, payload.patient_id)
+        stmt = select(ResolvedEntity).where(
+            ResolvedEntity.tenant_id == current_user.tenant_id,
+            ResolvedEntity.patient_id == payload.patient_id,
+            ResolvedEntity.entity_type == "medication",
+            ResolvedEntity.status == "active",
+            ResolvedEntity.review_state != "unverified_draft",
+        )
+        res = await db.execute(stmt)
+        for ent in res.scalars().all():
+            if ent.display_name and ent.display_name not in all_meds:
+                all_meds.append(ent.display_name)
+
+    decomposed_map: dict[str, list[IngredientSpecSchema]] = {}
+    for med in all_meds:
+        if not med or not med.strip():
+            continue
+        terms = decompose_medication(med)
+        specs: list[IngredientSpecSchema] = []
+        for t in terms:
+            if t.ingredients:
+                for ing in t.ingredients:
+                    specs.append(
+                        IngredientSpecSchema(
+                            canonical_name=ing.canonical_name,
+                            rxnorm_code=ing.rxnorm_code,
+                            drug_class=ing.drug_class,
+                            strength=ing.strength,
+                            is_ayush=ing.is_ayush,
+                        )
+                    )
+            else:
+                specs.append(
+                    IngredientSpecSchema(
+                        canonical_name=t.canonical_name,
+                        rxnorm_code=t.code,
+                        drug_class=t.drug_class or "unmapped",
+                    )
+                )
+        decomposed_map[med] = specs
+
+    alerts = check_medication_safety(all_meds, payload.allergies)
     return APIResponse(
         success=True,
-        data={
-            "original": res.original,
-            "canonical_name": res.canonical_name,
-            "system": res.system,
-            "code": res.code,
-            "drug_class": res.drug_class,
-        },
+        data=MedicationSafetyResponse(
+            alert_count=len(alerts),
+            decomposed_medications=decomposed_map,
+            alerts=[SafetyAlertSchema(**asdict(a)) for a in alerts],
+        ),
     )
 
 
 @router.post(
     "/medications/safety-check",
-    dependencies=[Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN))],
+    response_model=APIResponse[MedicationSafetyResponse],
+    dependencies=[Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT))],
 )
 async def run_medication_safety_check(
-    medications: list[str],
-    allergies: list[str] | None = None,
+    request: MedicationSafetyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
 ):
-    """Check a medication list for drug-drug interactions, duplicate therapy, and allergies."""
-    from dataclasses import asdict
-    from app.medication_safety import check_medication_safety
+    """Check a medication list for FDC duplicates, drug-drug & AYUSH interactions, and allergies."""
+    return await _execute_medication_safety(request, db, current_user)
 
-    alerts = check_medication_safety(medications, allergies)
-    return APIResponse(
-        success=True,
-        data={
-            "alert_count": len(alerts),
-            "alerts": [asdict(a) for a in alerts],
-        },
-    )
+
+@router.post(
+    "/medication-safety",
+    response_model=APIResponse[MedicationSafetyResponse],
+    dependencies=[Depends(require_role(UserRole.PHYSICIAN, UserRole.HOSPITAL_ADMIN, UserRole.ADMIN, UserRole.PATIENT))],
+)
+async def run_medication_safety_alias(
+    request: MedicationSafetyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Alias for medication safety check endpoint."""
+    return await _execute_medication_safety(request, db, current_user)

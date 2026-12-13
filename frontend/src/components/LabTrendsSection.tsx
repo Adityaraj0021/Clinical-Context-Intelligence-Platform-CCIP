@@ -14,11 +14,15 @@ export interface LabObservationItem {
   bundleId?: string;
   filename?: string;
   facility?: string;
+  sourceTrust?: string;
+  unitConverted?: boolean;
 }
 
 interface LabTrendsSectionProps {
   observations: LabObservationItem[];
   isLive: boolean;
+  derivedEgfr?: { egfr: number; unit: string; stage: string; equation: string } | null;
+  velocityAlerts?: Array<{ test_name: string; severity: string; message: string }>;
 }
 
 function statusBadgeVariant(status: string): "rose" | "amber" | "emerald" | "blue" {
@@ -28,7 +32,7 @@ function statusBadgeVariant(status: string): "rose" | "amber" | "emerald" | "blu
   return "blue";
 }
 
-export function LabTrendsSection({ observations, isLive }: LabTrendsSectionProps) {
+export function LabTrendsSection({ observations, isLive, derivedEgfr, velocityAlerts }: LabTrendsSectionProps) {
   const [viewMode, setViewMode] = useState<"report" | "trend">("report");
   const [searchTerm, setSearchTerm] = useState("");
   const [flaggedOnly, setFlaggedOnly] = useState(false);
@@ -97,6 +101,32 @@ export function LabTrendsSection({ observations, isLive }: LabTrendsSectionProps
 
   return (
     <div className="space-y-4">
+      {(derivedEgfr || (velocityAlerts && velocityAlerts.length > 0)) && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {derivedEgfr && (
+            <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs flex items-center justify-between">
+              <div>
+                <div className="font-semibold text-blue-900">Derived {derivedEgfr.equation} eGFR</div>
+                <div className="text-[11px] text-blue-700">{derivedEgfr.stage}</div>
+              </div>
+              <Badge variant="blue">
+                {derivedEgfr.egfr} {derivedEgfr.unit}
+              </Badge>
+            </div>
+          )}
+          {velocityAlerts && velocityAlerts.length > 0 && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs space-y-1">
+              <div className="font-semibold text-rose-900 flex items-center space-x-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
+                <span>Organ-Trend Velocity Alerts</span>
+              </div>
+              {velocityAlerts.map((v, i) => (
+                <div key={i} className="text-[11px] text-rose-800">{v.message}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {flaggedItems.length > 0 && (
         <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2">
           <div className="flex items-center space-x-2 text-xs font-semibold text-amber-900 uppercase tracking-wider">

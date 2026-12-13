@@ -75,6 +75,8 @@ class Consent(Base):
     status = Column(String(30), default="requested")
     abdm_consent_id = Column(String(255))
     abdm_consent_artifact = Column(JSON().with_variant(JSONB(), "postgresql"))
+    excluded_categories = Column(JSON().with_variant(JSONB(), "postgresql"), default=list)
+    caregiver_permissions = Column(JSON().with_variant(JSONB(), "postgresql"), default=dict)
     metadata_ = Column("metadata", JSON().with_variant(JSONB(), "postgresql"), default=dict)
     granted_at = Column(DateTime(timezone=True))
     revoked_at = Column(DateTime(timezone=True))

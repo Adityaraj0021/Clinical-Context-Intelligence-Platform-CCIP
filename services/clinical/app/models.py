@@ -62,6 +62,9 @@ class ResolvedEntity(Base):
     # Confidence and provenance
     confidence_score = Column(Float, default=1.0)  # 0.0 - 1.0
     source_count = Column(Integer, default=1)  # Number of source entities merged
+    source_trust = Column(String(50), default="hospital_verified")  # hospital_verified | patient_self_uploaded
+    review_state = Column(String(50), default="verified")  # verified | unverified_draft
+    sensitivity_category = Column(String(50))  # mental_health | hiv_sti | tuberculosis | reproductive_obgyn
     
     # Clinical context
     onset_date = Column(DateTime(timezone=True))
@@ -277,7 +280,14 @@ class MissingDataAlert(Base):
     detected_reason = Column(Text)  # Why was this flagged as missing?
     detection_method = Column(String(100))  # rule_based, ml_model, clinical_pathway
     
-    # Expected timeline
+    # Expected timeline & open-loop follow-up tracking
+    normalized_code = Column(String(100))
+    code_system = Column(String(50))
+    risk_tier = Column(String(30), default="routine")  # routine | urgent | critical
+    due_at = Column(DateTime(timezone=True))
+    order_resource_id = Column(UUID(as_uuid=True))
+    nudge_count = Column(Integer, default=0)
+    last_nudged_at = Column(DateTime(timezone=True))
     expected_date_range_start = Column(DateTime(timezone=True))
     expected_date_range_end = Column(DateTime(timezone=True))
     last_known_date = Column(DateTime(timezone=True))  # When was this data last available?

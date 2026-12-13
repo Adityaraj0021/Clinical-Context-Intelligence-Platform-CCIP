@@ -189,6 +189,12 @@ class MissingDataAlertResponse(BaseModel):
     patient_id: UUID
     data_type: str
     expected_field: Optional[str] = None
+    normalized_code: Optional[str] = None
+    code_system: Optional[str] = None
+    risk_tier: Optional[str] = "routine"
+    due_at: Optional[datetime] = None
+    found_resource_id: Optional[UUID] = None
+    nudge_count: Optional[int] = 0
     context: Optional[str] = None
     priority: str
     clinical_impact: Optional[str] = None
@@ -317,3 +323,40 @@ class BatchResolveResponse(BaseModel):
     total_conflicts_detected: int
     processing_time_seconds: float
     failed_patient_ids: List[UUID] = []
+
+
+# ============================================================================
+# Terminology & Medication Safety Schemas
+# ============================================================================
+
+class IngredientSpecSchema(BaseModel):
+    canonical_name: str
+    rxnorm_code: str
+    drug_class: str
+    strength: Optional[str] = None
+    is_ayush: bool = False
+
+
+class MedicationSafetyRequest(BaseModel):
+    """Request medication safety check across brands, FDCs, AYUSH herbs, and allergies."""
+    medications: List[str]
+    allergies: Optional[List[str]] = None
+    patient_id: Optional[UUID] = None
+
+
+class SafetyAlertSchema(BaseModel):
+    alert_type: str
+    severity: str
+    medications: List[str]
+    message: str
+    shared_ingredient: Optional[str] = None
+    uncertainty_note: Optional[str] = None
+    source_reference: Optional[str] = None
+    decomposed_ingredients: List[str] = Field(default_factory=list)
+
+
+class MedicationSafetyResponse(BaseModel):
+    alert_count: int
+    decomposed_medications: Dict[str, List[IngredientSpecSchema]] = Field(default_factory=dict)
+    alerts: List[SafetyAlertSchema]
+

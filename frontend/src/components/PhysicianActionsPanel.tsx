@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useState } from "react";
-import { abdmApi, fhirApi, kgApi } from "@/lib/api";
+import React, { useEffect, useState } from "react";
+import { abdmApi, clinicalApi, fhirApi, kgApi } from "@/lib/api";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
-import { Stethoscope, Network, Share2, CheckCircle2, X } from "lucide-react";
+import { Stethoscope, Network, Share2, CheckCircle2, X, AlertTriangle } from "lucide-react";
 
 interface PhysicianActionsPanelProps {
   patientId: string;
@@ -35,6 +35,29 @@ export function PhysicianActionsPanel({
   const [kgRels, setKgRels] = useState<any[]>([]);
   const [syncingKg, setSyncingKg] = useState(false);
   const [consents, setConsents] = useState<any[] | null>(null);
+  const [safetyAlerts, setSafetyAlerts] = useState<any[]>([]);
+  const [decomposedIngredients, setDecomposedIngredients] = useState<any[]>([]);
+
+  useEffect(() => {
+    const trimmed = medication.trim();
+    if (activeAction !== "note" || trimmed.length < 3) {
+      setSafetyAlerts([]);
+      setDecomposedIngredients([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const res = await clinicalApi.checkMedicationSafety([trimmed], [], patientId);
+        const data = res.data?.data || {};
+        setSafetyAlerts(data.alerts || []);
+        const map = data.decomposed_medications || {};
+        setDecomposedIngredients(map[trimmed] || []);
+      } catch {
+        setSafetyAlerts([]);
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [medication, activeAction, patientId]);
 
   const handleSaveConsultation = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,9 +208,32 @@ export function PhysicianActionsPanel({
           <input
             value={medication}
             onChange={(e) => setMedication(e.target.value)}
-            placeholder="Medication / Dosage (e.g. Metformin 500mg BID)"
+            placeholder="Medication / Dosage (e.g. Telma-H 40mg OD or Ashwagandha)"
             className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md"
           />
+          {decomposedIngredients.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {decomposedIngredients.map((ing: any, idx: number) => (
+                <Badge key={idx} variant={ing.is_ayush ? "purple" : "blue"}>
+                  {ing.canonical_name} {ing.strength || ""}
+                </Badge>
+              ))}
+            </div>
+          )}
+          {safetyAlerts.length > 0 && (
+            <div className="p-2 bg-rose-50 border border-rose-200 rounded-md space-y-1">
+              <div className="flex items-center space-x-1 text-[11px] font-semibold text-rose-800">
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
+                <span>Medication Safety Alert ({safetyAlerts.length})</span>
+              </div>
+              {safetyAlerts.map((a: any, i: number) => (
+                <div key={i} className="text-[11px] text-rose-700">
+                  <strong>[{a.severity?.toUpperCase()}]</strong> {a.message}
+                  {a.uncertainty_note && <div className="text-[10px] text-rose-600 italic">{a.uncertainty_note}</div>}
+                </div>
+              ))}
+            </div>
+          )}
           <textarea
             rows={3}
             value={noteText}

@@ -24,15 +24,15 @@ The FHIR Service provides a standardized way to ingest, store, and retrieve heal
 
 ### Key Features
 
-- **FHIR R4 Bundle Ingestion:** Validate and ingest FHIR bundles (transaction, batch, document, message types)
-- **Dual Storage Architecture:**
-  - **PostgreSQL JSONB:** For fast querying, filtering, and indexing of FHIR resources
-  - **MinIO Object Storage:** For audit trail, compliance, and original bundle preservation
-- **Resource Extraction:** Parse bundles and extract individual resources (Patient, Observation, Condition, Procedure, etc.)
-- **Patient/Organization Linking:** Automatically link resources to internal patient and organization IDs
-- **Validation:** Pre-ingestion validation using `fhir.resources` library
-- **Query Capabilities:** List bundles/resources by type, patient, organization, date ranges
-- **Statistics:** Aggregate metrics on ingested data
+- **FHIR R4 Bundle & Multi-Format Ingestion:** Validate and ingest FHIR bundles plus PDF, image, HL7 v2, CDA/FHIR XML, CSV, DOCX, TXT, and DICOM
+- **3-Tier OCR / VLM Pipeline (`ocr_pipeline.py`):**
+  - **Tier 1 (`pymupdf` / `pypdf`):** Native text extraction (`< 30 chars/page` or image escalates to Tier 2)
+  - **Tier 2 (`rapidocr-onnxruntime` + `pypdfium2`):** CPU OCR on scans/phone photos (`avg_confidence < 0.70`, garbled text, or handwritten prescription escalates to Tier 3)
+  - **Tier 3 (VLM behind `ccip_shared.llm_policy`):** Sends only failed/handwritten page image(s) to Ollama/vLLM (`qwen2.5vl:7b`) or Gemini (if permitted), strictly validated via Pydantic `StructuredPrescriptionExtraction`
+- **`sourceTrust` & Quarantine Review Queue:** Low-confidence/handwritten patient uploads enter `review_state="unverified_draft"` and are excluded from automated KG/Clinical certainty until confirmed via the side-by-side clinician review queue
+- **PM-JAY / TPA Pre-Authorization Assembler:** ICD-10 evidence checklists (`I21`, `H25`, `N18`, `S72`) + audit-stamped SHA-256 provenance manifests
+- **Stigma-Safe Consent Pre-Filtering:** Filters `list_resources_by_patient` using `ConsentScope` (`excluded_categories`, `hi_types`, date bounds)
+- **Dual Storage Architecture:** PostgreSQL JSONB (`fhir_schema`, Alembic `001` + `002`) + MinIO object storage
 
 ### Supported FHIR Resources
 
@@ -507,7 +507,20 @@ curl http://localhost:8004/api/v1/fhir/statistics \
 
 ---
 
-### 9. Health Check
+### 9. Prescription Review Queue & PM-JAY Pre-Authorization Endpoints
+
+- **POST** `/documents/upload` — Multi-format ingestion through the 3-tier OCR/VLM pipeline with automatic `unverified_draft` quarantine for handwritten/low-confidence prescriptions
+- **GET** `/documents/review-queue` — List quarantined `unverified_draft` prescriptions/documents
+- **GET** `/documents/{bundle_id}/attachment` — Stream original MinIO attachment bytes for side-by-side preview
+- **POST** `/documents/{bundle_id}/review` — Confirm or correct extracted medications and promote `review_state` to `verified` (preserving `sourceTrust`)
+- **POST** `/preauth/check` — Evaluate PM-JAY / TPA package readiness (`hospital_verified` vs `patient_self_uploaded` vs `missing`)
+- **POST** `/preauth/export` — Export audit-stamped dossier manifest with SHA-256 hashes
+
+*Schema note:* Alembic migration `002_ocr_tiers_and_quarantine.py` adds `source_trust`, `review_state`, `extraction_tier`, `extraction_confidence`, `sensitivity_category`, and `clinical_recorded_at` to `fhir_schema.fhir_resources`.
+
+---
+
+### 10. Health Check
 
 **GET** `/health`
 

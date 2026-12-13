@@ -1,5 +1,27 @@
 import { LabObservationItem } from "@/components/LabTrendsSection";
 
+export function normalizeLabValueString(testName: string, rawLatest: string): { display: string; converted: boolean } {
+  const m = String(rawLatest || "").trim().match(/^(-?\d+(?:\.\d+)?)\s*(.*)$/);
+  if (!m) return { display: rawLatest, converted: false };
+  const val = parseFloat(m[1]);
+  const unit = (m[2] || "").trim().toLowerCase().replace("μ", "µ");
+  const test = (testName || "").toLowerCase();
+
+  if (test.includes("glucose") || test.includes("sugar") || test.includes("fbs")) {
+    if (unit === "mmol/l") return { display: `${(val * 18.0182).toFixed(1)} mg/dL`, converted: true };
+  }
+  if (test.includes("creatinine")) {
+    if (unit === "umol/l" || unit === "µmol/l") return { display: `${(val / 88.4).toFixed(2)} mg/dL`, converted: true };
+  }
+  if (test.includes("hemoglobin") && !test.includes("a1c")) {
+    if (unit === "g/l") return { display: `${(val / 10).toFixed(1)} g/dL`, converted: true };
+  }
+  if (test.includes("cholesterol")) {
+    if (unit === "mmol/l") return { display: `${(val * 38.67).toFixed(1)} mg/dL`, converted: true };
+  }
+  return { display: rawLatest, converted: false };
+}
+
 export function computeLabStatus(latest: string, normal: string): string {
   const numMatch = String(latest || "").match(/^\s*(\d+(?:\.\d+)?)/);
   if (!numMatch || !normal) return "Verified";
@@ -76,15 +98,22 @@ export function mapPatientFhirResources(resources: any[]): {
       };
     });
 
-  const observations: LabObservationItem[] = resources
+  const rawObservations: LabObservationItem[] = resources
     .filter((r: any) => r.resource_type === "Observation")
     .map((r: any) => {
-      const latest = r.resource_data?.valueString || "Recorded";
+      const testName = r.resource_data?.code?.text || "Observation";
+      const rawLatest = r.resource_data?.valueString || "Recorded";
+      const normRes = normalizeLabValueString(testName, rawLatest);
+      const latest = normRes.display;
       const normal = r.resource_data?.referenceRange?.[0]?.text || "From uploaded report";
       const storedStatus = r.resource_data?.interpretation?.[0]?.text;
       const docMeta = r.bundle_id ? bundleMetaMap.get(r.bundle_id) : undefined;
+      const sourceTrust =
+        r.resource_data?.sourceTrust ||
+        r.metadata?.source_trust ||
+        (docMeta ? "patient_self_uploaded" : "hospital_verified");
       return {
-        test: r.resource_data?.code?.text || "Observation",
+        test: testName,
         latest,
         normal,
         status: storedStatus || computeLabStatus(latest, normal),
@@ -99,8 +128,23 @@ export function mapPatientFhirResources(resources: any[]): {
           docMeta?.facility ||
           r.source_organization_name ||
           "Uploaded Lab",
+        sourceTrust,
+        unitConverted: normRes.converted,
       };
     });
+
+  // Prefer hospital_verified over patient_self_uploaded when same test + date exist
+  const dedupMap = new Map<string, LabObservationItem>();
+  for (const obs of rawObservations) {
+    const key = `${obs.test.trim().toLowerCase()}::${obs.date}`;
+    const existing = dedupMap.get(key);
+    if (!existing) {
+      dedupMap.set(key, obs);
+    } else if (existing.sourceTrust !== "hospital_verified" && obs.sourceTrust === "hospital_verified") {
+      dedupMap.set(key, obs);
+    }
+  }
+  const observations = Array.from(dedupMap.values());
 
   const enrichedDocs = docs.map((d: any) => {
     if (d.details !== d.filename) return d;

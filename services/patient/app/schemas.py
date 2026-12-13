@@ -68,9 +68,11 @@ class ABHALinkRequest(BaseModel):
 class ConsentCreateRequest(BaseModel):
     granted_to_user_id: uuid.UUID | None = None
     granted_to_org_id: uuid.UUID | None = None
-    consent_type: str = Field(..., pattern="^(data_access|data_share|abdm_hip|abdm_hiu)$")
+    consent_type: str = Field(..., pattern="^(data_access|data_share|abdm_hip|abdm_hiu|caregiver)$")
     purpose: str | None = None
     hi_types: list[str] = Field(default_factory=list)
+    excluded_categories: list[str] = Field(default_factory=list)
+    caregiver_permissions: dict[str, Any] = Field(default_factory=dict)
     date_range_from: datetime | None = None
     date_range_to: datetime | None = None
     expiry_at: datetime | None = None
@@ -83,6 +85,11 @@ class ConsentResponse(BaseModel):
     granted_to_org_id: uuid.UUID | None
     consent_type: str
     purpose: str | None
+    hi_types: list[str] = Field(default_factory=list)
+    excluded_categories: list[str] = Field(default_factory=list)
+    caregiver_permissions: dict[str, Any] = Field(default_factory=dict)
+    date_range_from: datetime | None = None
+    date_range_to: datetime | None = None
     status: str
     expiry_at: datetime | None
     granted_at: datetime | None
@@ -91,3 +98,13 @@ class ConsentResponse(BaseModel):
 
 class ConsentUpdateRequest(BaseModel):
     status: str = Field(..., pattern="^(granted|denied|revoked)$")
+
+
+class CaregiverDelegationRequest(BaseModel):
+    caregiver_user_id: uuid.UUID
+    relationship: str = Field("family_caregiver", max_length=50)
+    expires_in_days: int = Field(30, ge=1, le=365)
+    excluded_categories: list[str] = Field(default_factory=list)
+    can_view_schedules: bool = True
+    can_receive_reminders: bool = True
+    can_view_consents: bool = True
